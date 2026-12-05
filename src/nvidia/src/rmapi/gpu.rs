@@ -3213,23 +3213,30 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm` [D], 1928 bytes).
-/// TPC mask for a logical GPC selector, or `None` when the selector is out of range for this
-/// architecture.
+/// 0x2080122b `NV2080_CTRL_CMD_GR_GET_TPC_MASK` (`_nv058182rm` [D], 24 bytes): the TPC mask of the
+/// logical GPC `gpcId`, or `None` when the tree has to refuse the selector.
 ///
 /// `CMD_GPU_GET_FERMI_TPC_INFO` (0x20800138) forwards to `CMD_GR_TPC_MASK` (0x2080122b), so both
-/// ask this one question. A valid selector returns its mask. A selector past the active topology
-/// answers zero on GP104 (`0x130:4`), as stock selector 0x1f does, and is refused elsewhere.
-pub fn tpc_mask_for(facts: &GpuFacts, fs: &GrFloorsweeping, gpc_id: u32) -> Option<u32> {
+/// ask this one question, and this helper is the one rule behind both. One implementation is what
+/// keeps the two selectors from drifting apart: the tree once carried a GP100/GP104 rule in the
+/// `CMD_GR_TPC_MASK` arm while this helper allowed GP104 only, so the same query succeeded
+/// through one selector and was refused through the other.
+///
+/// A valid selector returns its mask. A selector past the active topology answers zero on GP104
+/// (`0x130:4`), as stock 580.178.04's selector 0x1f does (`295731c`), and is refused with
+/// `INVALID_ARGUMENT` on every other chip, GP100 (`0x130:0`) included.
+pub fn tpc_mask_for(arch: &[u32; 3], fs: &GrFloorsweeping, gpc_id: u32) -> Option<u32> {
     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
         return Some(fs.tpc_masks[gpc_id as usize]);
     }
-    if facts.arch()[..2] == [0x130, 4] {
+    if arch[..2] == [0x130, 4] {
         return Some(0);
     }
     None
 }
 
+/// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm` [D], 1928 bytes): the
+/// floorsweeping topology queries the GR manager answers.
 pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
     let num_queries = u16::from_le_bytes([params[0], params[1]]) as usize;
     if num_queries > 0x60 {
@@ -8621,7 +8628,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // past the active topology, or the same query succeeds through one selector and
             // fails through the other.
             CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
-                Some(fs) => match tpc_mask_for(&gpu, fs, get(params, 0)) {
+                Some(fs) => match tpc_mask_for(&gpu.arch(), fs, get(params, 0)) {
                     Some(mask) => {
                         put(params, 4, mask);
                         status::OK
@@ -8662,23 +8669,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
+            // `tpc_mask_for` holds the whole rule, the selector past the active topology
+            // included, and the forwarding 0x20800138 above uses it too: the same gpcId has to
+            // get the same status through either selector.
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                Some(fs) => match tpc_mask_for(&gpu.arch(), fs, get(params, 0x10)) {
+                    Some(mask) => {
+                        put(params, 0x14, mask);
                         status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 4) {
-                        // GP100 and GP104 answer a zero TPC mask with NV_OK, as the
-                        // stock selector 0x1f does: CUDA walks every GPC slot of the
-                        // chip and treats INVALID_ARGUMENT past the active count as a
-                        // failed device discovery.
-                        put(params, 0x14, 0);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
                     }
-                }
+                    None => status::INVALID_ARGUMENT,
+                },
                 None => status::NOT_SUPPORTED,
             },
             CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
