@@ -16,6 +16,10 @@ const GR_STATUS: u32 = 0x40060c;
 const GR_ACTIVITY: u32 = 0x400700;
 const HUB_MMU_CONTROL: u32 = 0x100c80;
 const GPC_MMU_CONTROL: u32 = 0x418880;
+/// FECS host-interrupt pending word (FECS + 0xc18). The signed GP104 path samples
+/// it once, in `gp107_firmware::verify_context_sizes`; nvdriver#554 says the board
+/// raises the interrupt later, so the graphics wait loops sample it as well.
+const FECS_HOST_PENDING: u32 = 0x40_9c18;
 
 /// Idle-wait sites. Every stall note carries the site, so one flat `code value`
 /// serial line names the boundary of `GoldenInit::program`/`program_bundles`
@@ -47,6 +51,20 @@ const NOTE_GR_BUNDLE_HEAD_ADDRESS: u32 = 0x4c47_061a;
 const NOTE_GR_BUNDLE_HEAD_STATUS: u32 = 0x4c47_061b;
 const NOTE_GR_BUNDLE_HEAD_ACTIVITY: u32 = 0x4c47_061c;
 const NOTE_GR_STALL_DUMP: u32 = 0x4c47_0610;
+/// P104 golden-init stall (nvdriver#554): the FECS host-interrupt pending word and
+/// the PGRAPH FIFO-access word, sampled while a graphics wait spins. The tree reads
+/// the pending word once, before golden init, and has no GR interrupt handler, so an
+/// interrupt raised later would leave FIFO access cleared and the wait stuck.
+const NOTE_FECS_PENDING_FIRST: u32 = 0x4c47_0228;
+const NOTE_FIFO_ACCESS_LOST: u32 = 0x4c47_0229;
+const NOTE_FECS_SERVICE_COUNT: u32 = 0x4c47_022a;
+const NOTE_FECS_PENDING_AT_TIMEOUT: u32 = 0x4c47_022b;
+const NOTE_FIFO_ACCESS_AT_TIMEOUT: u32 = 0x4c47_022c;
+/// GPC_STATUS (0x400604) and ROP_STATUS (0x400608): a validity mask, then the two
+/// words at `base + 1` and `base + 2`, sampled before the first GO_IDLE and again
+/// when its wait gives up. Spec: the never-run diagnostic `fd34204a` of 20261203.
+const NOTE_GR_UNITS_BEFORE_GO_IDLE: u32 = 0x4c47_0233;
+const NOTE_GR_UNITS_AT_TIMEOUT: u32 = 0x4c47_0236;
 const GR_STALL_DUMP: [u32; 8] = [
     0x40060c, // GR_STATUS
     0x400700, // GR_ACTIVITY
@@ -319,6 +337,9 @@ impl GoldenInit {
                         nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_STATUS, status);
                         nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_ACTIVITY, activity);
                     }
+                    if index == 0x11 && address == 0x1e100 && data == 1 {
+                        note_gr_unit_status(guard, NOTE_GR_UNITS_BEFORE_GO_IDLE);
+                    }
                 }
                 guard.write(0x400200, address)?;
                 if address as u16 == 0xe100 {
@@ -369,6 +390,91 @@ fn note_graphics_stall(
     }
 }
 
+/// Watches the two words that decide whether a GR wait can ever drain on the signed
+/// GP104 path: the FECS host-interrupt pending word and the PGRAPH FIFO access word.
+/// The tree samples the pending word only once, before golden init, and has no GR
+/// interrupt handler, so an interrupt raised later would go unserviced and leave FIFO
+/// access cleared (nvdriver#554). Servicing is rate limited to 1 ms so a 2 s wait
+/// cannot flood the log.
+struct FecsWatch {
+    pending_first: u32,
+    fifo_lost: u32,
+    services: u32,
+    last_pending: u32,
+    last_fifo: u32,
+    next_service_ns: u64,
+}
+
+impl FecsWatch {
+    fn new(now_ns: u64) -> Self {
+        Self {
+            pending_first: 0,
+            fifo_lost: 0,
+            services: 0,
+            last_pending: 0,
+            last_fifo: u32::MAX,
+            next_service_ns: now_ns,
+        }
+    }
+
+    fn poll(&mut self, guard: &mut LockedGpuRegisters, now_ns: u64) {
+        self.last_pending = guard.read(FECS_HOST_PENDING).unwrap_or(u32::MAX);
+        self.last_fifo = guard.read(FIFO_ACCESS).unwrap_or(u32::MAX);
+        if self.last_pending != 0 && self.pending_first == 0 {
+            self.pending_first = self.last_pending;
+            unsafe {
+                nv_rs_bringup_note(guard.pci_token(), NOTE_FECS_PENDING_FIRST, self.pending_first)
+            };
+        }
+        if self.last_fifo & FIFO_ACCESS_ENABLE != FIFO_ACCESS_ENABLE && self.fifo_lost == 0 {
+            self.fifo_lost = 1;
+            unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_FIFO_ACCESS_LOST, self.last_fifo) };
+        }
+        if now_ns >= self.next_service_ns {
+            self.next_service_ns = now_ns.saturating_add(1_000_000);
+            if let Ok(Some((pending, code))) =
+                super::gp107_firmware::service_fecs_host_interrupt(guard)
+            {
+                self.services = self.services.saturating_add(1);
+                if self.services == 1 {
+                    unsafe {
+                        nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code);
+                        nv_rs_bringup_note(guard.pci_token(), 0x4c47_0225, pending);
+                    }
+                }
+            }
+        }
+    }
+
+    fn report(&self, guard: &mut LockedGpuRegisters) {
+        let pci = guard.pci_token();
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_FECS_PENDING_FIRST, self.pending_first);
+            nv_rs_bringup_note(pci, NOTE_FIFO_ACCESS_LOST, self.fifo_lost);
+            nv_rs_bringup_note(pci, NOTE_FECS_SERVICE_COUNT, self.services);
+            nv_rs_bringup_note(pci, NOTE_FECS_PENDING_AT_TIMEOUT, self.last_pending);
+            nv_rs_bringup_note(pci, NOTE_FIFO_ACCESS_AT_TIMEOUT, self.last_fifo);
+        }
+    }
+}
+
+/// Read-only GPC_STATUS and ROP_STATUS. An unreadable word is logged as
+/// `0xffffffff` and left out of the validity mask.
+fn note_gr_unit_status(guard: &mut LockedGpuRegisters, base: u32) {
+    let pci = guard.pci_token();
+    let mut valid = 0u32;
+    for (index, address) in [0x400604u32, 0x400608].into_iter().enumerate() {
+        match guard.read(address) {
+            Ok(word) => {
+                valid |= 1 << index;
+                unsafe { nv_rs_bringup_note(pci, base + 1 + index as u32, word) };
+            }
+            Err(_) => unsafe { nv_rs_bringup_note(pci, base + 1 + index as u32, u32::MAX) },
+        }
+    }
+    unsafe { nv_rs_bringup_note(pci, base, valid) };
+}
+
 /// Waits for `busy` bits of `status` to clear. A timeout is reported twice: the
 /// note names the site, the waited register and mask, the last word read and the
 /// elapsed time, and [`note_graphics_stall`] adds the engine state. A word the
@@ -384,6 +490,7 @@ fn wait_graphics(
     let mut clock = LinuxClock;
     let start = clock.monotonic_ns();
     let mut last = u32::MAX;
+    let mut watch = FecsWatch::new(start);
     loop {
         match super::gp107_firmware::read_pri_status(guard, status) {
             Ok(value) => {
@@ -404,7 +511,10 @@ fn wait_graphics(
             }
         }
         let elapsed = clock.monotonic_ns().wrapping_sub(start);
+        watch.poll(guard, elapsed);
         if elapsed >= 2_000_000_000 {
+            watch.report(guard);
+            note_gr_unit_status(guard, NOTE_GR_UNITS_AT_TIMEOUT);
             note_graphics_stall(guard, site, status, busy, last, (elapsed / 1_000_000) as u32);
             return Err(-110);
         }

@@ -1249,21 +1249,61 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
     Err(-110)
 }
 
+/// The FECS host-interrupt pending word and the PGRAPH FIFO access word. The tree
+/// samples the pending word once, before golden init, so a board that raises the
+/// interrupt later is never serviced.
+const FECS_HOST_PENDING: u32 = 0x40_9c18;
+const FIFO_ACCESS: u32 = 0x40_0500;
+const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
+
+/// Acknowledge the FECS host interrupt if one is pending and restore PGRAPH FIFO
+/// access, as a GR interrupt handler would. Starting FECS/GPCCS clears the access
+/// bit, and Nouveau ends every GR interrupt by writing it back (`gf100_gr_intr`,
+/// engine/gr/gf100.c); `gp100_gr.rs` does the same before `sw_ctx`. Without it the
+/// front end never drains the first GO_IDLE bundle: `0x40060c` stays busy and
+/// golden init times out (-110), the P104 stall. nvdriver#554 (`161cb870`, "GR FIFO
+/// re-enable") names this write on GP104 after that board acks the interrupt; this
+/// tree acked the interrupt once, at FECS boot, and never looked again.
+///
+/// Returns the acknowledged `(pending, code)` pair, or `None` when nothing was
+/// pending. FIFO access is restored either way.
+pub(crate) fn service_fecs_host_interrupt(
+    guard: &mut LockedGpuRegisters,
+) -> Result<Option<(u32, u32)>, i32> {
+    let pending = guard.read(FECS_HOST_PENDING)?;
+    if pending == 0 {
+        guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
+        return Ok(None);
+    }
+    let code = guard.read(FECS + 0x818)?;
+    guard.write(0x409c20, pending)?;
+    guard.write(FECS + 0x858, u32::MAX)?;
+    guard.write(0x400100, 0x0008_0000)?;
+    guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
+    Ok(Some((pending, code)))
+}
+
 // After the ready message, query the firmware instead of assuming the
 // context sizes from a later GPU. Nouveau v6.8 nvkm/engine/gr/gf100.c.
 #[inline(never)]
 fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
     // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
-    // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
-    // (GP104) and the GP107 path leave it clear, so this is a no-op there.
-    let pending = guard.read(0x409c18)?;
-    if pending != 0 {
-        let code = guard.read(FECS + 0x818)?;
-        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code) };
-        guard.write(0x409c20, pending)?;
-        guard.write(FECS + 0x858, u32::MAX)?;
-        guard.write(0x400100, 0x0008_0000)?;
+    // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. The
+    // P104-100 raises it too, but nvdriver#554 places it after this single sample, which is why the
+    // graphics wait loops in gp107_gr.rs service it as well; both samples are recorded so the two
+    // can be compared.
+    let pending = guard.read(FECS_HOST_PENDING)?;
+    let fifo_before = guard.read(FIFO_ACCESS).unwrap_or(u32::MAX);
+    unsafe {
+        nv_rs_bringup_note(guard.pci_token(), 0x4c47_0226, pending);
+        nv_rs_bringup_note(guard.pci_token(), 0x4c47_0227, fifo_before);
+    }
+    if let Some((pending, code)) = service_fecs_host_interrupt(guard)? {
+        unsafe {
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code);
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_0225, pending);
+        }
     }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
