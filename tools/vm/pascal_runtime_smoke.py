@@ -2,10 +2,10 @@
 """Guest-only CUDA and b12359 model smoke. The check command replays logs offline.
 
 One card or several: the guest never trusts a hardcoded PCI address. It enumerates
-the NVIDIA functions the guest PCI bus actually has, matches them to the expected
-card device IDs from the kernel command line, and derives every ordinal with
-cuDeviceGetPCIBusId. A single model run then covers every card at once when more
-than one is staged, exactly as the stock driver does.
+the NVIDIA functions the guest PCI bus actually has, matches them to the staged card
+device IDs, and derives every ordinal with cuDeviceGetPCIBusId. A single model run
+then covers every card at once when more than one is staged, exactly as the stock
+driver does.
 """
 
 import argparse
@@ -19,14 +19,16 @@ import subprocess
 import sys
 
 
+# card -> PCI device ID. This is the only identity a card has before the guest sees
+# it, and the only thing the plan can tell the guest about a card.
+#
+# A guest bus address deliberately does not live here. Only the guest can read it
+# off its own PCI bus (`discover_guest_cards`), and an address table was how a
+# device ID once got passed around as if it were one.
 CARDS = {
-    "gp100": ("0000:01:00.0", "0x15f8"),
-    "gp104": ("0000:03:00.0", "0x1b87"),
+    "gp100": "0x15f8",
+    "gp104": "0x1b87",
 }
-# card -> PCI device ID. This is the only identity a card is known by at run time;
-# the guest bus address is whatever the passthrough topology produced.
-DEVICE_IDS = {card: entry[1] for card, entry in CARDS.items()}
-DEVICE_ORDER = tuple(CARDS)
 ARTIFACT_SHA256 = {
     "llama": "15472995c69d23fd6350f84b1fb73156698bab77b20438b617bcd8e1e9a9a11f",
     "model": "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739",
@@ -90,7 +92,9 @@ def parse_cards(value):
     """`gp100:0x15f8,gp104:0x1b87` -> `[(card, device_id), ...]`, in stated order.
 
     One parser serves the kernel command line, the staging plan and the offline
-    check, so they cannot disagree about which cards are expected.
+    check, so they cannot disagree about which cards are expected. The device ID is
+    checked against the card it is claimed to identify: a card list that names the
+    wrong ID for a card would make the guest look for a function that is not there.
     """
     entries = []
     for token in (value or "").split(","):
@@ -102,6 +106,8 @@ def parse_cards(value):
             raise Refused(f"unknown card in card list: {token!r}")
         if not re.fullmatch(r"0x[0-9a-f]{4}", device_id):
             raise Refused(f"bad PCI device ID in card list: {token!r}")
+        if device_id != CARDS[card]:
+            raise Refused(f"card list names {card} with device ID {device_id}")
         if any(existing == card for existing, _ in entries):
             raise Refused(f"duplicate card in card list: {card}")
         entries.append((card, device_id))
@@ -110,18 +116,40 @@ def parse_cards(value):
     return entries
 
 
+def staged_cards(cards):
+    """`["gp100", "gp104"]` -> `[(card, device_id), ...]`, in the order named.
+
+    The staged card list reaches the guest as plain card names on the command line
+    of each stage, so the device IDs are looked up here in one place instead of
+    being carried through every argv.
+    """
+    if isinstance(cards, str):
+        cards = [cards]
+    cards = list(cards)
+    unknown = [card for card in cards if card not in CARDS]
+    if unknown or not cards:
+        raise Refused(f"unknown or empty staged card list: {cards}")
+    if len(set(cards)) != len(cards):
+        raise Refused(f"a staged card was named twice: {cards}")
+    return [(card, CARDS[card]) for card in cards]
+
+
 def fmt_cards(pairs):
     return ",".join(f"{card}:{device_id}" for card, device_id in pairs)
 
 
-def cmdline_cards(default=DEVICE_ORDER[0]):
-    """The expected cards as the launcher staged them; the single-card default
-    keeps an older guest image working unchanged."""
-    value = cmdline_value(CARDS_CMDLINE, "")
-    try:
-        return parse_cards(value) if value else [(default, DEVICE_IDS[default])]
-    except Refused:
-        return [(default, DEVICE_IDS[default])]
+def cmdline_device_ids(tokens):
+    """The staged card device IDs the launcher put on the guest kernel cmdline.
+
+    A device ID is all the plan knows about a card; this never yields a bus
+    address, because the plan does not know one. The guest compares the result
+    with its own card list, so a guest started for other cards refuses loudly.
+    """
+    for token in tokens:
+        key, _, value = token.partition("=")
+        if key == CARDS_CMDLINE and value:
+            return parse_cards(value)
+    raise Refused(f"missing {CARDS_CMDLINE} on the guest kernel command line")
 
 
 def size_mib(value):
@@ -378,7 +406,8 @@ def model_command(binary, model, count=1):
 
 
 def run_guest(args):
-    expected = parse_cards(args.cards)
+    # The namespace launcher passes the staged cards as plain names, one argv each.
+    expected = staged_cards(args.cards)
     count = len(expected)
     ordinals = expected_ordinals(count)
     bdfs = guest_cards(expected)
@@ -468,9 +497,16 @@ def main(argv=None):
                 args.bdf, len(args.bdf) if args.single else None)))
             return 0
         if args.action == "check":
-            resolved = {card: CARDS[card][0] for card in args.cards}
+            # The guest bus address is only known to the guest that ran the log, so
+            # every card has to bring its own; there is no card table to fall back on.
+            resolved = {}
             for card, bdf in zip(args.cards, args.bdf):
+                if not BDF_RE.fullmatch(bdf):
+                    raise Refused(f"bad guest PCI BDF for {card}: {bdf!r}")
                 resolved[card] = bdf
+            missing = [card for card in args.cards if card not in resolved]
+            if missing:
+                raise Refused("no guest PCI address given for: " + ", ".join(missing))
             expected = ([name for name in args.expect_devices.split(",") if name]
                         or expected_ordinals(len(args.cards)))
             result = check_model(
@@ -478,7 +514,7 @@ def main(argv=None):
                 resolved[args.cards[0]], expected,
             )
             result["card_devices"] = [
-                {"card": card, "device_id": DEVICE_IDS[card], "bdf": resolved[card],
+                {"card": card, "device_id": CARDS[card], "bdf": resolved[card],
                  "cuda": name}
                 for card, name in zip(args.cards, expected)
             ]

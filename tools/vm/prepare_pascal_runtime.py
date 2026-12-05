@@ -2,10 +2,11 @@
 """Stage a normal Pascal runtime guest and emit a launch plan without starting it.
 
 One card or two: `--host-bdf` may be repeated, and each occurrence adds its own
-`pcie-root-port` plus one `vfio-pci` device. The guest bus address of every card is
-decided here (root-port index + 1, which is what QEMU assigns) and the guest is told
-the card device IDs, so it discovers the same addresses by device ID instead of
-trusting this file. A single `--host-bdf` is staged exactly as before.
+`pcie-root-port` plus one `vfio-pci` device. QEMU gives the bridge of the first port
+bus 01 and the bridges after it the buses that follow, which is why the card order
+here is the CUDA order in the guest; the guest bus address itself is never written
+down here, because only the guest can read it (it finds every card by device ID on
+its own PCI bus). A single `--host-bdf` is staged exactly as before.
 """
 
 import argparse
@@ -20,7 +21,7 @@ import tempfile
 
 from p104_devinit_guest import parse_sha256
 from pascal_runtime_guest import verify_module
-from pascal_runtime_smoke import CARDS, DEVICE_IDS, fmt_cards, parse_cards
+from pascal_runtime_smoke import CARDS, fmt_cards
 from run_vfio_guest import (
     ROOT, build_initramfs, build_qemu_cmd, build_vfio_device_arg, validate_iommu_group,
 )
@@ -41,10 +42,12 @@ def card_list(value):
 
 
 def qemu_plan(out, qemu, cards, host_bdfs, llama_dir):
-    """One `pcie-root-port` per card, each port on its own bus.
+    """One `pcie-root-port` per card, each port on its own bridge.
 
-    QEMU numbers the root ports 1, 2, ... and that is the guest bus address of each
-    card, which is why the card order here is the CUDA order in the guest.
+    `slot`/`chassis` are the hotplug slot numbers QEMU reports, not the guest PCI
+    address: the address is the bus QEMU assigns to the port's bridge, and the guest
+    reads it back by device ID. The order here still decides the CUDA order, because
+    QEMU hands the bridges their buses in creation order.
     """
     cards = card_list(cards)
     host_bdfs = [host_bdfs] if isinstance(host_bdfs, str) else list(host_bdfs or [])
@@ -67,7 +70,7 @@ def qemu_plan(out, qemu, cards, host_bdfs, llama_dir):
     ]
     args[-1] += (
         " pascal_runtime_smoke_guest=1 firmware_class.path=/kmods"
-        f" pascal_card_devices={fmt_cards((card, DEVICE_IDS[card]) for card in cards)}"
+        f" pascal_card_devices={fmt_cards((card, CARDS[card]) for card in cards)}"
     )
     return args
 
@@ -80,7 +83,7 @@ def launcher(args, out, cards, expected, host_bdfs):
     """
     lines = ["#!/bin/sh", "set -eu"]
     for card, bdf in zip(cards, host_bdfs):
-        device_id = CARDS[card][1]
+        device_id = CARDS[card]
         # No subshell around `exit`: a refusal must stop the launch before QEMU runs.
         lines += [
             f"if [ -e /sys/bus/pci/devices/{shlex.quote(bdf)}/driver ]; then"
@@ -137,9 +140,9 @@ def require_host_card(card, bdf):
     if not path.is_dir():
         raise SystemExit(f"refused: no such host PCI device {bdf}")
     vendor, device = (path / "vendor").read_text().strip(), (path / "device").read_text().strip()
-    if (vendor, device) != ("0x10de", CARDS[card][1]):
+    if (vendor, device) != ("0x10de", CARDS[card]):
         raise SystemExit(
-            f"refused: {bdf} is {vendor}:{device}, not {card} ({CARDS[card][1]})")
+            f"refused: {bdf} is {vendor}:{device}, not {card} ({CARDS[card]})")
     group = (path / "iommu_group").resolve().name
     if not group.isdigit():
         raise SystemExit(f"refused: {bdf} has no IOMMU group")

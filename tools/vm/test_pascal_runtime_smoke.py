@@ -100,7 +100,10 @@ class SmokeTests(unittest.TestCase):
                 output = (root / f"gpu-{index}.out").read_text()
                 log = (root / f"gpu-{index}.log").read_text()
                 smoke.check_model(0, output, log, bdf)
-                guest_bdf = smoke.CARDS[("gp100", "gp104")[index]][0]
+                # Any other guest address must be refused, and the same log passes
+                # once it states that address. The card table has no address to
+                # borrow for this, so the fixture names one explicitly.
+                guest_bdf = ("0000:01:00.0", "0000:03:00.0")[index]
                 if guest_bdf != bdf:
                     with self.assertRaises(smoke.Refused):
                         smoke.check_model(0, output, log, guest_bdf)

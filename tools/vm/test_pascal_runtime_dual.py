@@ -4,13 +4,20 @@
 These tests never touch a GPU: they pin the shape of the two-card QEMU plan, the
 staged card list the guest is told about, the per-card CUDA mask, and the rule that
 a run which used only one of two staged cards is refused.
+
+`GuestChainTests` goes further and executes the guest itself against a fixture PCI
+bus, because a test that only ever staged a plan cannot see how the guest resolved
+a card to a bus function.
 """
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pascal_runtime_guest as guest
 import pascal_runtime_smoke as smoke
@@ -25,6 +32,15 @@ GUEST_BDFS = {"gp100": "0000:01:00.0", "gp104": "0000:02:00.0"}
 
 
 STAGED = [(card, GUEST_BDFS[card], f"CUDA{index}") for index, card in enumerate(CARDS)]
+
+
+def pci_tree(root, functions):
+    """A minimal `/sys/bus/pci/devices` tree: {bdf: (vendor, device)}."""
+    for bdf, (vendor, device) in functions.items():
+        (root / bdf).mkdir(parents=True)
+        (root / bdf / "vendor").write_text(vendor + "\n")
+        (root / bdf / "device").write_text(device + "\n")
+    return root
 
 
 def device_line(ordinal, bdf, name="NVIDIA P100"):
@@ -118,11 +134,7 @@ class DualGuestTests(unittest.TestCase):
     def fixture(self, functions):
         """A minimal `/sys/bus/pci/devices` tree: {bdf: (vendor, device)}."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "devices"
-        for bdf, (vendor, device) in functions.items():
-            (root / bdf).mkdir(parents=True)
-            (root / bdf / "vendor").write_text(vendor + "\n")
-            (root / bdf / "device").write_text(device + "\n")
-        return root
+        return pci_tree(root, functions)
 
     def test_guest_discovers_both_cards_by_device_id(self):
         # Guest addresses are whatever the passthrough produced, never hardcoded.
@@ -188,6 +200,8 @@ class DualGuestTests(unittest.TestCase):
                                         record["card_devices"][1]]},
             {**record, "cuda_ordinals": [1, 0]},
             {**record, "cuda_visible_devices": "0"},
+            {**record, "cuda_visible_devices": "0,0"},
+            {key: value for key, value in record.items() if key != "layers"},
         ):
             with self.subTest(broken=json.dumps(broken)[:120]):
                 with self.assertRaises(smoke.Refused):
@@ -257,7 +271,7 @@ class DualModelTests(unittest.TestCase):
         self.assertEqual(smoke.parse_cards("gp100:0x15f8,gp104:0x1b87"),
                          [("gp100", "0x15f8"), ("gp104", "0x1b87")])
         for bad in ("", "gp100", "gp100:", "gp999:0x15f8", "gp100:15f8",
-                    "gp100:0x15f8,gp100:0x15f8", "gp100:0x15f8,"):
+                    "gp100:0x1b87", "gp100:0x15f8,gp100:0x15f8", "gp100:0x15f8,"):
             with self.subTest(bad=bad):
                 if bad == "gp100:0x15f8,":
                     self.assertEqual(smoke.parse_cards(bad), [("gp100", "0x15f8")])
@@ -267,6 +281,213 @@ class DualModelTests(unittest.TestCase):
                 else:
                     with self.assertRaises(smoke.Refused):
                         smoke.parse_cards(bad)
+
+    def test_staged_card_names_become_device_ids(self):
+        self.assertEqual(smoke.staged_cards(["gp104"]), [("gp104", "0x1b87")])
+        self.assertEqual(smoke.staged_cards(["gp100", "gp104"]),
+                         [("gp100", "0x15f8"), ("gp104", "0x1b87")])
+        for bad in ([], ["gp999"], ["gp104", "gp104"]):
+            with self.subTest(bad=bad), self.assertRaises(smoke.Refused):
+                smoke.staged_cards(bad)
+
+
+def serial(record):
+    return "boot\r\n" + guest.PREFIX + json.dumps(record) + "\r\n"
+
+
+def card_report(entries, visible="0,1"):
+    """`[(card, guest BDF, model MiB), ...]` -> what the inner runner reports."""
+    return {
+        "passed": True,
+        "cuda_ordinals": [f"CUDA{index}" for index in range(len(entries))],
+        "cuda_visible_devices": visible,
+        "card_devices": [
+            {"card": card, "device_id": smoke.CARDS[card], "bdf": bdf,
+             "cuda": f"CUDA{index}", "model_mib": mib}
+            for index, (card, bdf, mib) in enumerate(entries)],
+    }
+
+
+def card_log(entries, tensor_split=True):
+    """`[(card, guest BDF, model MiB), ...]` -> the llama log of that run."""
+    return model_log([(f"CUDA{index}", bdf, f"NVIDIA {card}")
+                      for index, (card, bdf, _) in enumerate(entries)],
+                     [(f"CUDA{index}", mib) for index, (_, _, mib) in enumerate(entries)],
+                     tensor_split=tensor_split)
+
+
+class GuestChainTests(unittest.TestCase):
+    """Execute the guest chain itself against a fixture PCI bus.
+
+    The staging tests above only ever built a plan, and the guest code that turns a
+    staged card into a guest bus function was never run offline; a device ID passed
+    off as an address therefore reached the hardware. `chain()` runs the real
+    `pascal_runtime_guest.run_guest` with every absolute guest path pointed at a
+    fixture tree, so discovery, the insmod parameters, the namespace command and the
+    durable record are all exercised here.
+    """
+
+    def chain(self, cards, functions, cmdline, report=None, model_text=""):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cmdline_file = work / "cmdline"
+        cmdline_file.write_text(f"{smoke.GUEST_MARKER} {cmdline}\n")
+        module = work / "nvidia_rs.ko"
+        module.write_bytes(b"fixture module")
+        llama = work / "llama-completion"
+        llama.write_bytes(b"")
+        sysfs = pci_tree(work / "sys", functions)
+        result = work / "result"
+        result.mkdir()
+        (result / "cuda.out").write_text("".join(
+            json.dumps({"call": name, "status": 0}) + "\n" for name in smoke.CUDA_CALLS))
+        (result / "model-command.json").write_text(json.dumps({"returncode": 0}))
+        (result / "model.out").write_text(smoke.EXPECTED_COMPLETION + "\n")
+        (result / "model.log").write_text(model_text)
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[0] == "/bin/insmod":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(report), stderr="")
+
+        real_path = Path
+
+        def guest_path(*parts):
+            # A revision that reads the kernel command line directly still has to
+            # be drivable by this test, so the path is redirected, not just patched.
+            return cmdline_file if parts == ("/proc/cmdline",) else real_path(*parts)
+
+        sha256 = hashlib.sha256(module.read_bytes()).hexdigest()
+        with patch.object(guest, "MODULE", module), \
+                patch.object(guest, "CMDLINE", cmdline_file, create=True), \
+                patch.object(guest, "SYSFS", sysfs, create=True), \
+                patch.object(guest, "LLAMA", llama, create=True), \
+                patch.object(guest, "RESULT", result), \
+                patch.object(guest, "require_nodes", lambda cards, dev=None: None,
+                             create=True), \
+                patch.object(guest, "Path", guest_path), \
+                patch.object(guest.subprocess, "run", fake_run):
+            # `main` prints the record together with the terminal verdict, and that
+            # is the line the host verifier parses.
+            record = {"passed": True, **guest.run_guest(cards, sha256)}
+        return record, calls, sha256
+
+    def test_guest_bus_decides_the_address_of_one_and_two_cards(self):
+        one = pci_tree(Path(self.enterContext(tempfile.TemporaryDirectory())) / "sys",
+                       {"0000:01:00.0": ("0x10de", "0x1b87")})
+        self.assertEqual(guest.discovered_bdfs(["gp104"], one),
+                         [("gp104", "0000:01:00.0")])
+        two = pci_tree(Path(self.enterContext(tempfile.TemporaryDirectory())) / "sys",
+                       {"0000:01:00.0": ("0x10de", "0x15f8"),
+                        "0000:02:00.0": ("0x10de", "0x1b87"),
+                        "0000:00:1f.0": ("0x8086", "0xa0a1")})
+        self.assertEqual(guest.discovered_bdfs(CARDS, two),
+                         [("gp100", "0000:01:00.0"), ("gp104", "0000:02:00.0")])
+
+    def test_a_card_that_is_absent_refuses_by_device_id(self):
+        root = pci_tree(Path(self.enterContext(tempfile.TemporaryDirectory())) / "sys",
+                        {"0000:01:00.0": ("0x10de", "0x1b87")})
+        with self.assertRaisesRegex(smoke.Refused, "0x15f8"):
+            guest.discovered_bdfs(["gp100"], root)
+
+    def test_single_card_run_hands_the_discovered_address_to_every_stage(self):
+        entries = [("gp104", "0000:01:00.0", "12,56")]
+        record, calls, sha256 = self.chain(
+            "gp104", {"0000:01:00.0": ("0x10de", "0x1b87")},
+            "pascal_card_devices=gp104:0x1b87", card_report(entries, visible="0"),
+            card_log(entries, tensor_split=False))
+        insmod, namespace = calls
+        self.assertIn("pci_target=0000:01:00.0", insmod)
+        self.assertNotIn("0x1b87", " ".join(insmod))
+        self.assertEqual([namespace[i + 1] for i, arg in enumerate(namespace)
+                          if arg == "--bdf"], ["0=0000:01:00.0"])
+        self.assertEqual([namespace[i + 1] for i, arg in enumerate(namespace)
+                          if arg == "--gpu-node"], ["0=/dev/nvidia-rs-rmapi-gpu0"])
+        self.assertEqual(record["bdf"], "0000:01:00.0")
+        self.assertEqual([entry["bdf"] for entry in record["card_devices"]],
+                         ["0000:01:00.0"])
+        self.assertEqual(guest.verify_serial(serial(record), "gp104", sha256), record)
+
+    def test_two_card_run_hands_both_discovered_addresses_to_every_stage(self):
+        entries = [("gp100", "0000:01:00.0", "300,00"),
+                   ("gp104", "0000:02:00.0", "120,50")]
+        record, calls, sha256 = self.chain(
+            CARDS, {"0000:01:00.0": ("0x10de", "0x15f8"),
+                    "0000:02:00.0": ("0x10de", "0x1b87")},
+            "pascal_card_devices=gp100:0x15f8,gp104:0x1b87",
+            card_report(entries), card_log(entries))
+        insmod, namespace = calls
+        self.assertIn("pci_target=0000:01:00.0,0000:02:00.0", insmod)
+        self.assertFalse(any("0x15f8" in arg or "0x1b87" in arg for arg in insmod))
+        self.assertEqual([namespace[i + 1] for i, arg in enumerate(namespace)
+                          if arg == "--bdf"], ["0=0000:01:00.0", "1=0000:02:00.0"])
+        self.assertEqual([namespace[i + 1] for i, arg in enumerate(namespace)
+                          if arg == "--gpu-node"],
+                         ["0=/dev/nvidia-rs-rmapi-gpu0", "1=/dev/nvidia-rs-rmapi-gpu1"])
+        self.assertEqual(record["bdf"], "0000:01:00.0")
+        self.assertEqual([entry["bdf"] for entry in record["card_devices"]],
+                         ["0000:01:00.0", "0000:02:00.0"])
+        self.assertEqual([entry["cuda"] for entry in record["card_devices"]],
+                         ["CUDA0", "CUDA1"])
+        self.assertEqual(guest.verify_serial(serial(record), "gp100,gp104", sha256), record)
+
+    def test_two_card_run_follows_the_guest_bus_not_the_staged_order(self):
+        # The P104 on the first guest bus and the P100 on the second: the addresses
+        # follow the passthrough, and the CUDA mask follows the guest bus too.
+        entries = [("gp100", "0000:02:00.0", "300,00"),
+                   ("gp104", "0000:01:00.0", "120,50")]
+        record, calls, sha256 = self.chain(
+            CARDS, {"0000:01:00.0": ("0x10de", "0x1b87"),
+                    "0000:02:00.0": ("0x10de", "0x15f8")},
+            "pascal_card_devices=gp100:0x15f8,gp104:0x1b87",
+            card_report(entries, visible="1,0"), card_log(entries))
+        insmod, _ = calls
+        self.assertIn("pci_target=0000:02:00.0,0000:01:00.0", insmod)
+        self.assertEqual(record["cuda_visible_devices"], "1,0")
+        self.assertEqual(guest.verify_serial(serial(record), "gp100,gp104", sha256), record)
+
+    def test_a_guest_started_for_other_cards_refuses(self):
+        with self.assertRaisesRegex(smoke.Refused, "command line"):
+            self.chain(CARDS, {"0000:01:00.0": ("0x10de", "0x15f8"),
+                               "0000:02:00.0": ("0x10de", "0x1b87")},
+                       "pascal_card_devices=gp104:0x1b87")
+
+    def test_a_stage_that_names_another_address_refuses(self):
+        entries = [("gp100", "0000:01:00.0", "300,00"),
+                   ("gp104", "0000:02:00.0", "120,50")]
+        report = card_report(entries)
+        report["card_devices"][1]["bdf"] = "0000:09:00.0"
+        with self.assertRaisesRegex(smoke.Refused, "0000:09:00.0"):
+            self.chain(CARDS, {"0000:01:00.0": ("0x10de", "0x15f8"),
+                               "0000:02:00.0": ("0x10de", "0x1b87")},
+                       "pascal_card_devices=gp100:0x15f8,gp104:0x1b87",
+                       report, card_log(entries))
+
+    def test_native_nodes_are_required_for_every_card(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("nvidia-rs-rmapi-ctl", "nvidia-rs-rmapi-gpu0", "nvidia-rs-uvm"):
+            (root / name).write_text("")
+        with self.assertRaisesRegex(smoke.Refused, "nvidia-rs-rmapi-ctl"):
+            guest.require_nodes(["gp100"], root)
+        with patch.object(guest.stat, "S_ISCHR", lambda mode: True):
+            guest.require_nodes(["gp100"], root)
+            with self.assertRaises(FileNotFoundError):
+                guest.require_nodes(["gp100", "gp104"], root)
+
+    def test_inner_runner_takes_the_card_names_the_launcher_passes(self):
+        seen = {}
+
+        def fake_guest_cards(expected):
+            seen["expected"] = expected
+            return {card: "0000:01:00.0" for card, _ in expected}
+
+        args = SimpleNamespace(cards=CARDS, llama=Path(__file__), model=Path(__file__),
+                               cuda_smoke=Path(__file__), output=Path("/nonexistent"))
+        with patch.object(smoke, "guest_cards", fake_guest_cards), \
+                self.assertRaisesRegex(smoke.Refused, "SHA-256"):
+            smoke.run_guest(args)
+        self.assertEqual(seen["expected"], [("gp100", "0x15f8"), ("gp104", "0x1b87")])
 
 
 if __name__ == "__main__":
