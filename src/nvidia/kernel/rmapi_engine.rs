@@ -3567,6 +3567,17 @@ impl LiveEngine {
         result
     }
 
+    #[inline(never)]
+    fn pramin_verify_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        nv_rs_core::gpu::pramin_plan::verify_zero_pascal_with(
+            phys,
+            bytes,
+            || self.read_pascal_register(PRAMIN_WIN_REG as u32),
+            |window| self.write_pascal_register(PRAMIN_WIN_REG, window),
+            |win_offset| self.read_pci_checked(PRAMIN_BASE + u64::from(win_offset)),
+        )
+    }
+
     /// `uvm_pt_vidmem`: the activation number when this engine can hold UVM client page tables
     /// in video memory (a live Pascal engine), else `None`.
     pub fn uvm_pt_vidmem_epoch(&self) -> Option<u32> {
@@ -4840,9 +4851,21 @@ impl Engine for LiveEngine {
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
-        for &(offset, val) in words {
-            self.pramin_write32(instance.address + u64::from(offset), val);
+        if words.is_empty() {
+            return status::OK;
         }
+        let saved = self.rd32(PRAMIN_WIN_REG);
+        let mut cur_win: Option<u32> = None;
+        for &(offset, val) in words {
+            let phys = instance.address + u64::from(offset);
+            let win = (phys >> 16) as u32;
+            if cur_win != Some(win) {
+                self.wr32(PRAMIN_WIN_REG, win);
+                cur_win = Some(win);
+            }
+            self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
+        }
+        self.wr32(PRAMIN_WIN_REG, saved);
         status::OK
     }
 
@@ -4902,13 +4925,11 @@ impl Engine for LiveEngine {
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
+            || self
+                .pramin_verify_zero_pascal_checked(page, Span::PAGE)
+                .is_err()
         {
             return status::INVALID_STATE;
-        }
-        for offset in (0..Span::PAGE).step_by(4) {
-            if self.pramin_read32_checked(page + offset) != Some(0) {
-                return status::INVALID_STATE;
-            }
         }
         status::OK
     }

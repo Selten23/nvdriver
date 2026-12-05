@@ -2,7 +2,7 @@
 //!
 //! Used by the kernel RM API engine to turn a host-RAM golden GR context shadow
 //! into window-batched BAR0 bulk-zero (`ZeroRun`) and non-zero word-write
-//! (`WriteRun`) operations, and to zero VRAM ranges with one
+//! (`WriteRun`) operations, and to zero or verify-zero VRAM ranges with one
 //! `NV_PBUS_BAR0_WINDOW` (`0x1700`) select per 64 KiB window.
 
 /// Size in bytes of a single `NV_PBUS_BAR0_WINDOW` PRAMIN window (64 KiB).
@@ -199,6 +199,48 @@ impl Iterator for PraminWindowSpanIter {
             word_count: word_count as u32,
         })
     }
+}
+
+/// Verifies that every 32-bit word in `[phys, phys + bytes)` reads as `0`
+/// through PRAMIN, saving `NV_PBUS_BAR0_WINDOW` once, selecting each 64 KiB
+/// window once (with readback verification), reading all words in the window,
+/// and restoring and verifying `NV_PBUS_BAR0_WINDOW` once at the end.
+///
+/// The restore is always attempted once `saved` has been read, even if a
+/// window select, data read, or non-zero check fails.
+pub fn verify_zero_pascal_with<RWin, WWin, RData>(
+    phys: u64,
+    bytes: u64,
+    mut read_window: RWin,
+    mut write_window: WWin,
+    mut read_data: RData,
+) -> Result<(), i32>
+where
+    RWin: FnMut() -> Option<u32>,
+    WWin: FnMut(u32) -> Result<(), i32>,
+    RData: FnMut(u32) -> Option<u32>,
+{
+    let spans = PraminWindowSpanIter::new(phys, bytes).map_err(|_| -22)?;
+    let saved = read_window().ok_or(-5)?;
+    let result = (|| {
+        for span in spans {
+            write_window(span.window)?;
+            if read_window() != Some(span.window) {
+                return Err(-5);
+            }
+            for i in 0..span.word_count {
+                if read_data(span.win_offset + i * 4) != Some(0) {
+                    return Err(-5);
+                }
+            }
+        }
+        Ok(())
+    })();
+    write_window(saved)?;
+    if read_window() != Some(saved) {
+        return Err(-5);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -502,5 +544,192 @@ mod tests {
         // Rejects unaligned phys for non-zero bytes, and window overflow.
         assert!(PraminWindowSpanIter::new(0x1002, 4).is_err());
         assert!(PraminWindowSpanIter::new(1u64 << 48, 4).is_err());
+    }
+
+    #[test]
+    fn verify_zero_pascal_batches_window_and_preserves_failure_semantics() {
+        use core::cell::Cell;
+
+        // 4 KiB page at 0x2_b700_3000: expect 1 save + 1 select write + 1 select read
+        // + 1024 data reads + 1 restore write + 1 restore read.
+        let saved_win = 0x1234u32;
+        let target_win = 0x2b700u32;
+        let cur_win = Cell::new(saved_win);
+        let mut win_reads = 0usize;
+        let mut win_writes = 0usize;
+        let mut data_reads = 0usize;
+        let res = verify_zero_pascal_with(
+            0x2_b700_3000,
+            0x1000,
+            || {
+                win_reads += 1;
+                Some(cur_win.get())
+            },
+            |w| {
+                win_writes += 1;
+                cur_win.set(w);
+                Ok(())
+            },
+            |off| {
+                assert_eq!(cur_win.get(), target_win);
+                assert!((0x3000..0x4000).contains(&off));
+                assert_eq!(off & 3, 0);
+                data_reads += 1;
+                Some(0)
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(cur_win.get(), saved_win);
+        assert_eq!(win_reads, 3); // save, verify select, verify restore
+        assert_eq!(win_writes, 2); // select, restore
+        assert_eq!(data_reads, 1024);
+
+        // Non-zero word at first, middle, and last word: must fail with -5 and restore saved window.
+        for bad_idx in [0u32, 511, 1023] {
+            let cur_win = Cell::new(saved_win);
+            let mut restored = false;
+            let mut seen_reads = 0u32;
+            let res = verify_zero_pascal_with(
+                0x2_b700_3000,
+                0x1000,
+                || Some(cur_win.get()),
+                |w| {
+                    if w == saved_win {
+                        restored = true;
+                    }
+                    cur_win.set(w);
+                    Ok(())
+                },
+                |off| {
+                    let idx = (off - 0x3000) / 4;
+                    seen_reads += 1;
+                    Some(if idx == bad_idx { 1 } else { 0 })
+                },
+            );
+            assert_eq!(res, Err(-5));
+            assert!(restored);
+            assert_eq!(cur_win.get(), saved_win);
+            assert_eq!(seen_reads, bad_idx + 1);
+        }
+
+        // Data read failure (`None`) mid-page: must fail with -5 and restore saved window.
+        {
+            let cur_win = Cell::new(saved_win);
+            let mut restored = false;
+            let res = verify_zero_pascal_with(
+                0x2_b700_3000,
+                0x1000,
+                || Some(cur_win.get()),
+                |w| {
+                    if w == saved_win {
+                        restored = true;
+                    }
+                    cur_win.set(w);
+                    Ok(())
+                },
+                |off| if off == 0x3010 { None } else { Some(0) },
+            );
+            assert_eq!(res, Err(-5));
+            assert!(restored);
+            assert_eq!(cur_win.get(), saved_win);
+        }
+
+        // Select readback mismatch: must not read any data and must restore saved window.
+        {
+            let cur_win = Cell::new(saved_win);
+            let mut data_reads = 0usize;
+            let mut restore_writes = 0usize;
+            let res = verify_zero_pascal_with(
+                0x2_b700_3000,
+                0x1000,
+                || Some(cur_win.get()),
+                |w| {
+                    if w == saved_win {
+                        restore_writes += 1;
+                        cur_win.set(w);
+                    }
+                    // Simulate stuck window register on select
+                    Ok(())
+                },
+                |_| {
+                    data_reads += 1;
+                    Some(0)
+                },
+            );
+            assert_eq!(res, Err(-5));
+            assert_eq!(data_reads, 0);
+            assert_eq!(restore_writes, 1);
+        }
+
+        // Restore verify failure after clean data reads: must return Err(-5).
+        {
+            let cur_win = Cell::new(saved_win);
+            let mut reads = 0usize;
+            let res = verify_zero_pascal_with(
+                0x2_b700_3000,
+                16,
+                || {
+                    reads += 1;
+                    if reads == 3 {
+                        Some(0xbad0_0000)
+                    } else {
+                        Some(cur_win.get())
+                    }
+                },
+                |w| {
+                    cur_win.set(w);
+                    Ok(())
+                },
+                |_| Some(0),
+            );
+            assert_eq!(res, Err(-5));
+        }
+
+        // Multi-window verification: crosses 64 KiB boundary (2 selects, 1 save, 1 restore).
+        {
+            let cur_win = Cell::new(saved_win);
+            let mut selects = Vec::new();
+            let mut data_reads = 0usize;
+            let res = verify_zero_pascal_with(
+                0x10_fff8,
+                16,
+                || Some(cur_win.get()),
+                |w| {
+                    selects.push(w);
+                    cur_win.set(w);
+                    Ok(())
+                },
+                |off| {
+                    data_reads += 1;
+                    if cur_win.get() == 0x10 {
+                        assert!(off == 0xfff8 || off == 0xfffc);
+                    } else {
+                        assert_eq!(cur_win.get(), 0x11);
+                        assert!(off == 0 || off == 4);
+                    }
+                    Some(0)
+                },
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(selects, vec![0x10, 0x11, saved_win]);
+            assert_eq!(data_reads, 4);
+        }
+
+        // Save read failure: returns -5 without writing window or reading data.
+        {
+            let mut writes = 0usize;
+            let res = verify_zero_pascal_with(
+                0x2_b700_3000,
+                0x1000,
+                || None,
+                |_| {
+                    writes += 1;
+                    Ok(())
+                },
+                |_| Some(0),
+            );
+            assert_eq!(res, Err(-5));
+            assert_eq!(writes, 0);
+        }
     }
 }
