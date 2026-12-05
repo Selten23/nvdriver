@@ -761,6 +761,16 @@ fn gp104_cold_post(
         return Err(-5);
     }
     let pack = firmware.pack().map_err(|_| -22)?;
+    // The boot loader and its metadata come from the container, by the stock descriptors of
+    // bundle 0x11432e0 (`acr_unload::{LOADER_HEADER, LOADER_CODE}` = 0x114fb00/0x114fb18,
+    // `tools/check_gp104_cold_stock_loader.py`). A `gp10x.fw` extracted before that bundle was
+    // added to `tools/extract_gv100_firmware.py` cannot run the sequence: say so here, where
+    // the log would otherwise stop at the firmware note with nothing naming the reason and the
+    // first open would fail with a bare -22.
+    if !acr_unload::devinit_loader_present(&pack) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0012) };
+        return Err(-22);
+    }
     let image = vbios_devinit::parse_devinit_from_rom(prom).map_err(|_| -22)?;
     let mut code = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
     let mut data = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;

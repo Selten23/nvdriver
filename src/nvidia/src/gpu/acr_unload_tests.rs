@@ -328,3 +328,49 @@ fn gp104_devinit_launch_matches_original() {
         assert_eq!(io.trace.last(), Some(&format!("r:2240c:{post:x}")));
     }
 }
+
+/// A container with one record per `(descriptor, decoded size)` at payload
+/// offsets that follow the record table. `flags = 0` keeps stored == decoded,
+/// which is what `Pack::parse` checks for a container it accepts.
+fn container(records: &[(u32, u32)]) -> Vec<u8> {
+    let table_end = 48 + 64 * records.len();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"NVRSFW01");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0x5a; 32]);
+    let mut payload = Vec::new();
+    for (descriptor, decoded) in records {
+        bytes.extend_from_slice(&descriptor.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // bundle: selected directly
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // tag: selected directly
+        bytes.extend_from_slice(&decoded.to_le_bytes());
+        bytes.extend_from_slice(&decoded.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&((table_end + payload.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // record word at +28, unused here
+        bytes.extend_from_slice(&[0u8; 32]); // stored sha256, not verified here
+        payload.resize(payload.len() + *decoded as usize, 0x11);
+    }
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+/// The GP104 first-open Devinit selects the stock PMU boot loader by descriptor
+/// (`0x114fb00` and `0x114fb18`, bundle `0x11432e0` of `_nv052066rm`). The
+/// 12-record `gp10x` container staged for the P104-100 carries the SEC2 pair of
+/// bundle `0x1143308` instead (`0x114fad0`, `0x114fae8`), so the Devinit cannot
+/// run from it and has to be refused before the PMU is touched, not discovered
+/// as a layout error inside the launcher.
+#[test]
+fn devinit_loader_presence_follows_the_stock_descriptors() {
+    let stocked = container(&[(LOADER_HEADER, 0x18), (LOADER_CODE, 0x300)]);
+    let pack = Pack::parse(&stocked).unwrap();
+    assert!(devinit_loader_present(&pack));
+    assert!(loader_scratch_bytes(&pack).is_ok());
+
+    let sec2_only = container(&[(0x0114_fad0, 0x18), (0x0114_fae8, 0x300)]);
+    let pack = Pack::parse(&sec2_only).unwrap();
+    assert!(!devinit_loader_present(&pack));
+    assert!(loader_scratch_bytes(&pack).is_err());
+}

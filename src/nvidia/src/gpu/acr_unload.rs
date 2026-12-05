@@ -574,6 +574,23 @@ pub fn loader_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
         .ok_or(Error::Buffer)
 }
 
+/// Whether the container carries the PMU boot loader pair the launcher reads by
+/// descriptor ([`LOADER_HEADER`], [`LOADER_CODE`], bundle `0x11432e0` of
+/// `_nv052066rm`): `loader_scratch_bytes`, `launch` and the GP104 Devinit
+/// (`gp104_devinit_on_pmu`, `_nv000286rm`) all select those two records directly.
+///
+/// The `gp10x` set of `tools/extract_gv100_firmware.py` only gained the bundle
+/// when the GP104 first-open Devinit became reachable, so a container extracted
+/// before that carries the SEC2 pair (`0x114fad0`/`0x114fae8` of bundle
+/// `0x1143308`) but not this one. A caller that needs the Devinit has to ask
+/// first and say so; inside `launch` the same condition is an anonymous layout
+/// error. The stock object's own loader is bundle `0x11432e0`:
+/// `tools/check_gp104_cold_stock_loader.py` requires exactly `0x114fb00` and
+/// `0x114fb18` there.
+pub fn devinit_loader_present(pack: &Pack<'_>) -> bool {
+    pack.descriptor(LOADER_HEADER).is_some() && pack.descriptor(LOADER_CODE).is_some()
+}
+
 /// _nv000286rm on a cold GP104 with both Devinit mappings present. The local
 /// Falcon configuration is the one used with Falcon+650 set to one.
 #[allow(clippy::too_many_arguments)]
