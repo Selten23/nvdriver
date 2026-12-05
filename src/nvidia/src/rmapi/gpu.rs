@@ -3254,7 +3254,17 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080122b `NV2080_CTRL_CMD_GR_GET_TPC_MASK` (`_nv058182rm` [D], 24 bytes): the TPC mask of the
-/// logical GPC `gpcId`, or `None` when the tree has to refuse the selector.
+/// GPC `gpcId`, or `None` when the tree has to refuse the selector.
+///
+/// `gpcId` is a PHYSICAL GPC number (a bit of `GrFloorsweeping::gpc_mask`), not the packed slot the
+/// masks are stored in: `GrFloorsweeping::from_registers` packs the masks of the active GPCs only,
+/// in increasing physical order. The reading was forced by real silicon -- on a GP104 (GTX 1070,
+/// `10de:1b81`) with physical GPC 1 fused off, libcuda asks for physical ids 0, 2 and 3; reading
+/// the id as a packed index answered `INVALID_ARGUMENT` for id 3 and stopped `cuInit` (nvdriver
+/// issue 628, section 2 of the report, which carries the reporter's local fix as the same
+/// popcount mapping). The sibling selector already does this mapping: the in-tree `grmgr_fs_info`
+/// query type 2 turns the physical id into the packed slot with the popcount of `gpc_mask` below
+/// its bit.
 ///
 /// `CMD_GPU_GET_FERMI_TPC_INFO` (0x20800138) forwards to `CMD_GR_TPC_MASK` (0x2080122b), so both
 /// ask this one question, and this helper is the one rule behind both. One implementation is what
@@ -3262,12 +3272,17 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 /// `CMD_GR_TPC_MASK` arm while this helper allowed GP104 only, so the same query succeeded
 /// through one selector and was refused through the other.
 ///
-/// A valid selector returns its mask. A selector past the active topology answers zero on GP104
-/// (`0x130:4`), as stock 580.178.04's selector 0x1f does (`295731c`), and is refused with
-/// `INVALID_ARGUMENT` on every other chip, GP100 (`0x130:0`) included.
+/// An active physical id returns that GPC's mask. An id that is not active (fused off) or is
+/// otherwise past the active topology answers zero on GP104 (`0x130:4`), as stock 580.178.04's
+/// selector 0x1f does (`295731c`), and is refused with `INVALID_ARGUMENT` on every other chip,
+/// GP100 (`0x130:0`) included. That zero answer is GP104-only; it is not widened to GP107
+/// (`0x130:7`) either.
 pub fn tpc_mask_for(arch: &[u32; 3], fs: &GrFloorsweeping, gpc_id: u32) -> Option<u32> {
-    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-        return Some(fs.tpc_masks[gpc_id as usize]);
+    if gpc_id < 32 && fs.gpc_mask & (1u32 << gpc_id) != 0 {
+        let logical = (fs.gpc_mask & ((1u32 << gpc_id) - 1)).count_ones() as usize;
+        if logical < fs.tpc_masks.len() {
+            return Some(fs.tpc_masks[logical]);
+        }
     }
     if arch[..2] == [0x130, 4] {
         return Some(0);

@@ -5579,11 +5579,82 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
 }
 
 #[test]
-fn pascal_gr_tpc_mask_answers_zero_only_for_gp104_inactive_gpcs() {
-    // Physical GPCs 1 and 3 survive. Logical GPCs 0 and 1 address their
-    // packed TPC masks, while logical index 3 is out of range. Both selectors that ask this
-    // question -- CMD_GR_TPC_MASK (0x2080122b) and the forwarding CMD_GPU_GET_FERMI_TPC_INFO
-    // (0x20800138) -- must answer alike.
+fn pascal_gr_tpc_mask_maps_physical_gpc_ids_to_their_packed_slots() {
+    // GP104 (0x130:4) with physical GPC 1 fused off: gpc_mask = 0b1101, so physical GPCs 0, 2 and
+    // 3 are active and the packed array holds their masks in that order. The three masks are
+    // distinct so a packed reading of `gpcId` (which would answer 0x1e for physical id 2) fails
+    // the assertions below. This is the GP104 arrangement of nvdriver issue 628: libcuda asks for
+    // physical ids 0, 2 and 3, and the packed reading refused id 3.
+    // The nine words are num_gpcs, tpcs_per_gpc, the GPC fuse mask and then the TPC fuse word of
+    // every physical GPC in order: physical 0 (fused nothing), physical 1 (fused, word ignored),
+    // physical 2 (fused TPC 0), physical 3 (fused TPCs 0 and 1).
+    let words = [4, 5, 0b0010, 0, 0, 0b0001, 0b0011, 0, 0];
+    let fs = GrFloorsweeping::from_registers(&words);
+    assert_eq!(fs.gpc_mask, 0b1101);
+    // `from_registers` packs by physical order: physical 0 -> slot 0, physical 2 -> slot 1,
+    // physical 3 -> slot 2, and physical 1 leaves no slot.
+    assert_eq!(fs.tpc_masks, [0x1f, 0x1e, 0x1c, 0, 0, 0, 0, 0]);
+    let gp104 = [0x130, 4, 0xa1];
+    let gp100 = [0x130, 0, 0xa1];
+    for (phys, expected) in [(0u32, 0x1fu32), (2, 0x1e), (3, 0x1c)] {
+        assert_eq!(
+            tpc_mask_for(&gp104, &fs, phys),
+            Some(expected),
+            "GP104 physical GPC {phys}"
+        );
+        assert_eq!(
+            tpc_mask_for(&gp100, &fs, phys),
+            Some(expected),
+            "GP100 physical GPC {phys}"
+        );
+    }
+    // Fused-off physical id 1 and ids past the active topology: zero on GP104 only.
+    for phys in [1u32, 4, 31] {
+        assert_eq!(
+            tpc_mask_for(&gp104, &fs, phys),
+            Some(0),
+            "GP104 inactive GPC {phys}"
+        );
+        assert_eq!(
+            tpc_mask_for(&gp100, &fs, phys),
+            None,
+            "GP100 inactive GPC {phys}"
+        );
+    }
+    // The GP104 zero answer is the existing rule and stays there; GP107 and Volta refuse.
+    assert_eq!(tpc_mask_for(&[0x130, 7, 0xa1], &fs, 4), None);
+    assert_eq!(tpc_mask_for(&[0x140, 0, 0xa1], &fs, 4), None);
+    // A bit the mask cannot hold (> 31) can never be active: INVALID_ARGUMENT off GP104.
+    assert_eq!(tpc_mask_for(&gp100, &fs, u32::MAX), None);
+
+    // `grmgr_fs_info` query type 2 is the in-tree precedent and already maps physical to packed
+    // this way; both selectors must answer the same mapping for the same physical id.
+    // Query entry 0 starts at params+8: type at +0xa (params[8..10]), status written at
+    // +0xc (params[12..16]), the physical id in at +0x10 (params[16..20]) and the packed slot out
+    // at +0x14 (params[20..24]).
+    let query = |phys_id: u32| {
+        let mut buf = std::vec![0u8; 1928];
+        buf[0..2].copy_from_slice(&1u16.to_le_bytes());
+        buf[8..10].copy_from_slice(&2u16.to_le_bytes());
+        buf[16..20].copy_from_slice(&phys_id.to_le_bytes());
+        assert_eq!(grmgr_fs_info(&fs, &mut buf), status::OK);
+        buf
+    };
+    // Physical GPC 3 is packed slot 2.
+    let active = query(3);
+    assert_eq!(word(&active, 12), status::OK.0);
+    assert_eq!(word(&active, 16), 3);
+    assert_eq!(word(&active, 20), 2);
+    // The fused-off physical id 1 has no packed slot: the sibling selector refuses it.
+    let fused = query(1);
+    assert_eq!(word(&fused, 12), status::INVALID_ARGUMENT.0);
+}
+
+#[test]
+fn pascal_gr_tpc_mask_only_returns_zero_for_inactive_gp104_gpcs() {
+    // Physical GPCs 1 and 3 survive. Both selectors that ask this question -- CMD_GR_TPC_MASK
+    // (0x2080122b) and the forwarding CMD_GPU_GET_FERMI_TPC_INFO (0x20800138) -- must answer
+    // alike.
     let fs = GrFloorsweeping::from_registers(&[4, 5, 0b0101, 0, 0b10, 0, 0b1000, 0, 0]);
     assert_eq!(fs.gpc_mask, 0b1010);
     // (boot0, PCI device id, topology, status of a selector past the active topology). The zero
@@ -5637,8 +5708,10 @@ fn pascal_gr_tpc_mask_answers_zero_only_for_gp104_inactive_gpcs() {
         let sentinel = 0xdead_beefu32;
         for gpc_id in [0u32, 1, 2, 3, u32::MAX] {
             let (expected_status, expected_mask) = match (topology, gpc_id) {
-                (Some(fs), 0) if fs.gpc_mask != 0 => (status::OK, 0x1d),
-                (Some(fs), 1) if fs.gpc_mask != 0 => (status::OK, 0x17),
+                (Some(fs), phys) if phys < 32 && fs.gpc_mask & (1u32 << phys) != 0 => (
+                    status::OK,
+                    fs.tpc_masks[(fs.gpc_mask & ((1u32 << phys) - 1)).count_ones() as usize],
+                ),
                 _ if inactive_status == status::OK => (status::OK, 0),
                 _ => (inactive_status, sentinel),
             };
