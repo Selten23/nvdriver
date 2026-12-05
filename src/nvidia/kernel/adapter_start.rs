@@ -2478,6 +2478,31 @@ fn try_gp107_runtime_clock(
     }
 }
 
+/// Run the GP104 first-open Devinit for the signed runtime, before it trusts a VRAM sample.
+///
+/// This is the same board-driven sequence the legacy path runs below
+/// (`devinit_bringup::gp104_runtime_vram`): `vbios_devinit::gp104_devinit_admitted` names the
+/// board by PCI device id, the board PROM supplies the Devinit image, and a `gp10x.fw`
+/// without the stock PMU boot loader is refused with note `0x80000012` and `-22`. A board
+/// outside the admitted set is left untouched (`Ok(())` here), so the caller keeps its own
+/// refusal. Reached only from the GP104 signed-runtime branch, after that start has proved
+/// itself the runtime thread; GP100/GP102/GP106/GP107 never enter it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_runtime_devinit(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    // Requested before the BAR0 lock, as on the legacy path: the firmware loader sleeps and
+    // must not run under the register lock. The pack is released on return; a later fallback
+    // to the legacy path loads its own.
+    let firmware = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let _ = crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &firmware)?;
+    Ok(())
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_signed_runtime(
@@ -2492,14 +2517,33 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
-    let (fb_bytes, debug) = {
+    let (fb_bytes, mut debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
         )
     };
-    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let mut fb_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    if fb_bytes <= 512 << 20 && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        // A never-POSTed GP104 board (the P104-100 among them) answers `LOCAL_MEMORY_RANGE`
+        // zero until its first Devinit, so the sample above reads 0 MiB and the `-19` below
+        // would end the start before the legacy path Devinit could ever run. Run that same
+        // board-driven Devinit, then take a fresh sample: the PCI device id decides the
+        // boards (`vbios_devinit::gp104_devinit_admitted`), the card's own PROM supplies the
+        // image, and `gp104_cold_post` still refuses a `gp10x.fw` without the stock PMU boot
+        // loader (note `0x80000012`, `-22`). A board outside the admitted set is left
+        // untouched and keeps the `-19` exactly as before, and so does every other chip.
+        gp104_runtime_devinit(lease, profile)?;
+        let mut guard = unsafe { lease.lock_register_io()? };
+        fb_bytes = nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?;
+        fb_bytes =
+            nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+        // The signature fuse choice the runtime signs with, re-read now that Devinit has run,
+        // as the GP100 cold post reads it after its own POST and not before.
+        debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
+    }
     if fb_bytes <= 512 << 20 {
         const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
         unsafe {
