@@ -7,6 +7,7 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
+use nv_rs_core::gpu::vbios_devinit::{P104_100, TESLA_P100};
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
@@ -922,11 +923,16 @@ impl KernelGpu {
     }
 
     unsafe fn prepare_inner(pci: *mut c_void, info: ProbeInfo, private_owner: bool) -> Result<Self, i32> {
+        // The private owner is the dedicated diagnostic driver for one validated board at
+        // one BDF: the device ids are the named Pascal ones, the subdevice/boot0 pairs pin
+        // the exact board and slot a private reservation was qualified on. This is a
+        // separate decision from the shared first-open gate in `devinit_bringup`; opening
+        // that gate for the P104-100 does not admit it here, and it must not.
         if private_owner
             && !matches!(
                 (info.vendor, info.device, info.subvendor, info.subdevice, info.boot0),
-                (0x10de, 0x1b87, 0x10de, 0x1237, 0x1340_00a1)
-                    | (0x10de, 0x15f8, 0x10de, 0x118f, 0x1300_00a1)
+                (0x10de, P104_100, 0x10de, 0x1237, 0x1340_00a1)
+                    | (0x10de, TESLA_P100, 0x10de, 0x118f, 0x1300_00a1)
             )
         {
             return Err(-19);

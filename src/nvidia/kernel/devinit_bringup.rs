@@ -743,7 +743,11 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
     Ok(prom)
 }
 
-/// The discrete GP104 first-open Devinit path verified on Tesla P4.
+/// The discrete GP104 first-open Devinit path, verified on Tesla P4 and shared with every
+/// other board admitted by `vbios_devinit::gp104_devinit_admitted`. A P104-100 runs this
+/// same sequence because it is board-driven, not board-specific: the Devinit HS image is the
+/// BIT table of the card's own PROM window (`capture_gp104_prom`), so the board supplies its
+/// own differences and no foreign or user-supplied ROM can stand in for it.
 #[inline(never)]
 fn gp104_cold_post(
     guard: &mut LockedGpuRegisters,
@@ -806,6 +810,12 @@ fn gp104_cold_post(
 }
 
 /// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
+///
+/// Serves the GP104 boards admitted by `vbios_devinit::gp104_devinit_admitted` (Tesla P4,
+/// P104-100, GTX 1070) and returns `Ok(None)` for anything else, leaving the caller to probe
+/// the framebuffer as before. The decision is the PCI device id, not the chip: every caller
+/// has already established `ChipId::Gp104` from PMC_BOOT_0 (`0x134`), which is why the gate
+/// has to name the boards rather than the family.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gp104_runtime_vram(
@@ -813,17 +823,24 @@ pub(crate) fn gp104_runtime_vram(
     device: u16,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
-    const GTX_1070: u16 = 0x1b81;
-    if !matches!(device, TESLA_P4 | GTX_1070) {
+    // Admit the P104-100 here. Without it this gate returned `Ok(None)` before any Devinit,
+    // so the caller fell straight through to a framebuffer probe that reads zero, and the
+    // already-implemented 0x1b87 executor below (`pascal_devinit`, `gp104_devinit`,
+    // `vbios_devinit::parse_board_devinit`) was unreachable on real hardware.
+    if !vbios_devinit::gp104_devinit_admitted(device) {
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
-    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
-        // A firmware-initialized 1070 can already report usable memory.
+    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+        && vbios_devinit::gp104_trusts_preset_local_memory_range(device)
+    {
+        // A firmware-initialized 1070 can already report usable memory. This shortcut is
+        // deliberately 1070-only: a P104-100 leaves `LOCAL_MEMORY_RANGE` at zero until
+        // Devinit has run, so the sample is never allowed to stand in for the cold path
+        // below.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
         if raw == u32::MAX || raw >> 20 == 0xbad {
             return Err(-5);

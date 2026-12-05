@@ -22,7 +22,7 @@ use nv_rs_core::gpu::{
     legacy_hal::chip::ChipId,
     registers::RegisterIo,
     rom,
-    vbios_devinit::GV100_DEVINIT_PROM_BYTES,
+    vbios_devinit::{GV100_DEVINIT_PROM_BYTES, P104_100, TESLA_P100},
 };
 
 use crate::gpu::LockedGpuRegisters;
@@ -296,9 +296,11 @@ pub(crate) fn run_on_legacy_path(guard: &mut LockedGpuRegisters, chip: ChipId) -
     let Some(bound) = bound_device(pci) else {
         return 0x8000_0000 | 0x25;
     };
+    // The ids are the named ones from `vbios_devinit`, which also owns the ROM-vs-bound
+    // device match these arms rely on.
     match chip {
-        ChipId::Gp100 if declared == 0x15f8 => run_gp100(guard, pci, rom_buffer.as_slice()),
-        ChipId::Gp104 if declared == 0x1b87 => {
+        ChipId::Gp100 if declared == TESLA_P100 => run_gp100(guard, pci, rom_buffer.as_slice()),
+        ChipId::Gp104 if declared == P104_100 => {
             run_gp104(guard, pci, rom_buffer.as_slice(), bound)
         }
         // A ROM that names another board, or a chip this module has no executor for, is
