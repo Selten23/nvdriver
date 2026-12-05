@@ -1989,14 +1989,12 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
-/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
-/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 /// hwmon only: reads the thermal sensor (`0x20400`, as [`update_live_telemetry`] does) and
 /// publishes the temperature without touching the node's facts, so the runtime park loop
 /// can call it on a tick where an ioctl holds the node mutex. An out-of-range or unreadable
 /// sensor publishes nothing, and hwmon then ages the last value out.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     unsafe {
         unsafe extern "C" {
@@ -2038,6 +2036,10 @@ pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     }
 }
 
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
