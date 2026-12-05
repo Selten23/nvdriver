@@ -19,6 +19,11 @@ POSITIVE = {
     "model_rc": 0, "layers": "7/7", "generated_tokens": 8, "cuda_model_mib": "12.56",
     "completion": EXPECTED_COMPLETION,
     "cuda_calls": [{"call": name, "status": 0} for name in CUDA_CALLS],
+    # One durable record per staged card: every card must be present, on its own
+    # ordinal, with its own model memory. Single-card records keep this shape.
+    "card_devices": [{"card": "gp104", "device_id": "0x1b87", "bdf": "0000:03:00.0",
+                      "cuda": "CUDA0", "model_mib": "12.56"}],
+    "devices": [{"cuda": "CUDA0", "bdf": "0000:03:00.0", "model_mib": "12.56"}],
 }
 
 
@@ -95,9 +100,11 @@ class RuntimeGuestTests(unittest.TestCase):
         self.assertTrue(all("readonly=on" in share for share in shares))
         self.assertFalse(any("vfio-pci" in arg or "mount_tag=repo" in arg for arg in plan))
         pci = prepare.qemu_plan(out, qemu, "gp104", "0000:02:00.0", Path("/llama"))
-        self.assertIn("vfio-pci,host=0000:02:00.0,bus=rp3", pci)
+        self.assertIn("vfio-pci,host=0000:02:00.0,bus=rp1", pci)
         self.assertIn("pascal_runtime_smoke_guest=1", pci[-1])
-        self.assertIn("/dev/nvidia-rs-uvm", guest.command("gp104", POSITIVE["bdf"]))
+        self.assertIn("pascal_card_devices=gp104:0x1b87", pci[-1])
+        self.assertIn("/dev/nvidia-rs-uvm",
+                      guest.command(["gp104"], {"gp104": POSITIVE["bdf"]}))
 
 
 if __name__ == "__main__":
