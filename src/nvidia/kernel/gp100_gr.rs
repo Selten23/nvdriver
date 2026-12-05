@@ -125,7 +125,7 @@ impl NonContextInit {
     }
 }
 
-use nv_rs_core::gpu::gp100_sm_order::PesMasks;
+use nv_rs_core::gpu::pascal_sm_order::{self, PesMasks};
 use nv_rs_core::gpu::pascal_grctx::{gp100_method_class_allowed, ChipGr, GP100_GR};
 
 fn chip_gr() -> ChipGr {
@@ -634,14 +634,16 @@ impl Topology {
         Ok(())
     }
 
-    /// The PES masks as `gp100_sm_order` takes them (GP100 has two PES per GPC).
+    /// The PES masks as `pascal_sm_order` takes them (GP100 has two PES per GPC).
     fn pes_masks(&self) -> PesMasks {
-        let mut masks = [[0u8; 2]; MAX_GPCS];
+        let mut masks = [[0u8; pascal_sm_order::MAX_PES_PER_GPC]; pascal_sm_order::MAX_GPCS];
         for (gpc, dst) in masks.iter_mut().enumerate().take(self.gpcs as usize) {
-            *dst = [self.ppc_masks[gpc][0], self.ppc_masks[gpc][1]];
+            dst[0] = self.ppc_masks[gpc][0];
+            dst[1] = self.ppc_masks[gpc][1];
         }
         PesMasks {
             gpcs: self.gpcs,
+            ppc_nr: 2,
             masks,
         }
     }
@@ -649,7 +651,7 @@ impl Topology {
     /// gf100_grctx_generate_floorsweep with gm107 sm_id, gf117 rop_mapping, gm200 dist_skip_table / r406500 /
     /// tpc_mask, gk104 gpc_tpc_nr, gp100 smid_config.
     ///
-    /// SM ids follow `gp100_sm_order` (nouveau gv100_gr_oneinit_sm_id), as NVIDIA's driver numbers
+    /// SM ids follow `pascal_sm_order` (nouveau gv100_gr_oneinit_sm_id), as NVIDIA's driver numbers
     /// them. The per-TPC SM id registers (TPC 0x698, GPC 0xc10, TPC 0x088) are addressed by the
     /// non-PES-aware register index (nouveau gv100_grctx_generate_sm_id); the work distributor
     /// tables 0x405b60 / 0x405ba0 take the PES-aware TPC number (nvgpu gr_gv11b_load_smid_config,

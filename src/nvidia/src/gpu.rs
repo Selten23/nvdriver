@@ -96,7 +96,6 @@ pub mod gp100_replay;
 pub mod gp100_rtos;
 pub mod gp100_runtime_handoff;
 pub mod gp100_signature_selector;
-pub mod gp100_sm_order;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
@@ -198,6 +197,7 @@ pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod ofa_nvjpg;
 pub mod pascal_grctx;
+pub mod pascal_sm_order;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;

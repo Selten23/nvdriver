@@ -2488,9 +2488,10 @@ pub struct GpuFacts {
     pub pcie_link: Option<crate::gpu::pcie_bif::PcieLinkWords>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
-    /// GP100: the PES masks the graphics bring-up read and made its SM order from
-    /// (`gpu::gp100_sm_order`); 0x2080121b answers that order. `None` on other chips.
-    pub gr_pes: Option<crate::gpu::gp100_sm_order::PesMasks>,
+    /// Pascal: the PES masks the graphics bring-up read and made its SM order from
+    /// (`gpu::pascal_sm_order`); 0x2080121b answers that order. `None` elsewhere -- the shared
+    /// `gp107_gr` runtime still numbers its SMs by register index, so it publishes none.
+    pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2909,6 +2910,10 @@ impl GpuFacts {
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// Any Pascal GPU (`0x130`: GP100..GP108).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
     }
     fn is_quadro_p2000_mobile(&self) -> bool {
         self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
@@ -3953,15 +3958,15 @@ pub fn gr_global_sm_order_for_arch(
     status::OK
 }
 
-/// 0x2080121b on GP100: the SM order the graphics bring-up programmed (`gp100_sm_order`), as
+/// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
 /// NVIDIA's 580.178.04 answers it on the Tesla P100s: `gpcId`, `localTpcId` (the TPC's register
 /// index, 0..n-1 in its GPC), `localSmId` 0, `globalTpcId` = the SM id, `virtualTpcId` (the
 /// PES-aware TPC number); `virtualGpcId`, `migratableTpcId`, `ugpuId` and `physicalCpcId` stay 0
 /// as in NVIDIA's answer. `None` when the masks give no order (the caller answers as before).
 /// Out of line: the control dispatcher's kernel stack frame must not grow by it.
 #[inline(never)]
-pub fn gr_global_sm_order_gp100(
-    pes: &crate::gpu::gp100_sm_order::PesMasks,
+pub fn gr_global_sm_order_pascal(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
     params: &mut [u8],
 ) -> Option<NvStatus> {
     if params.len() < 9240 {
@@ -8554,8 +8559,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
                 Some(fs) => gpu
                     .gr_pes
-                    .filter(|_| gpu.is_gp100())
-                    .and_then(|pes| gr_global_sm_order_gp100(&pes, params))
+                    .filter(|_| gpu.is_pascal())
+                    .and_then(|pes| gr_global_sm_order_pascal(&pes, params))
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
@@ -8626,7 +8631,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // past the active topology, or the same query succeeds through one selector and
             // fails through the other.
             CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
-                Some(fs) => match tpc_mask_for(&gpu, fs, get(params, 0)) {
+                Some(fs) => match tpc_mask_for(gpu, fs, get(params, 0)) {
                     Some(mask) => {
                         put(params, 4, mask);
                         status::OK
@@ -8670,7 +8675,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // The rule, the selector past the active topology included, lives in `tpc_mask_for`,
             // which the forwarding 0x20800138 uses too, so both selectors answer alike.
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
-                Some(fs) => match tpc_mask_for(&gpu, fs, get(params, 0x10)) {
+                Some(fs) => match tpc_mask_for(gpu, fs, get(params, 0x10)) {
                     Some(mask) => {
                         put(params, 0x14, mask);
                         status::OK

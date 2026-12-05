@@ -8747,18 +8747,19 @@ fn sm_order_entries(params: &[u8]) -> (String, Vec<u16>, u16) {
 }
 
 #[test]
-fn gp100_global_sm_order_is_the_programmed_one() {
-    use crate::gpu::gp100_sm_order::PesMasks;
+fn pascal_global_sm_order_is_the_programmed_one() {
+    use crate::gpu::pascal_sm_order::PesMasks;
     // Card 0a:00.0's PES masks and NVIDIA 580.178.04's answer on that card.
     let card_0a = PesMasks {
         gpcs: 6,
+        ppc_nr: 2,
         masks: [
-            [0x15, 0x0a],
-            [0x05, 0x0a],
-            [0x05, 0x0a],
-            [0x15, 0x0a],
-            [0x15, 0x0a],
-            [0x15, 0x0a],
+            [0x15, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
         ],
     };
     let stock = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
@@ -8787,19 +8788,29 @@ fn gp100_global_sm_order_is_the_programmed_one() {
     );
     assert!(params[28 * 18..0x2400].iter().all(|&b| b == 0));
 
-    // Without the masks GP100 answers as before; other chips ignore them.
+    // Without the masks GP100 answers as before.
     p100.facts().gr_pes = None;
     let mut params = std::vec![0u8; 9240];
     assert_eq!(p100.control(CMD_GR_GLOBAL_SM_ORDER, &mut params), 0);
     assert_eq!(params, before);
+
+    // GP102 is inside the same signed Pascal runtime: with the masks it answers the
+    // PES-aware order the module computes, without them the round-robin fallback.
     let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
     gp102.facts().gr_fs = p100.facts().gr_fs;
     let mut old = std::vec![0u8; 9240];
     assert_eq!(gp102.control(CMD_GR_GLOBAL_SM_ORDER, &mut old), 0);
     gp102.facts().gr_pes = Some(card_0a);
-    let mut new = std::vec![0u8; 9240];
+    let mut new = std::vec![0xa5u8; 9240];
     assert_eq!(gp102.control(CMD_GR_GLOBAL_SM_ORDER, &mut new), 0);
-    assert_eq!(old, new);
+    assert_eq!(
+        sm_order_entries(&new),
+        (stock.join(" "), stock_virtual.to_vec(), 28)
+    );
+    let mut back = std::vec![0u8; 9240];
+    gp102.facts().gr_pes = None;
+    assert_eq!(gp102.control(CMD_GR_GLOBAL_SM_ORDER, &mut back), 0);
+    assert_eq!(back, old);
 }
 
 #[test]

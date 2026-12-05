@@ -2246,7 +2246,7 @@ pub(crate) unsafe fn gp104_private_rm_clean(gpu: u32) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn publish_gp100_pes_masks(
     pci: *mut core::ffi::c_void,
-    pes: Option<nv_rs_core::gpu::gp100_sm_order::PesMasks>,
+    pes: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
 ) {
     unsafe {
         unsafe extern "C" {
