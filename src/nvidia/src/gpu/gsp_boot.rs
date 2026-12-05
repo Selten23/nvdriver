@@ -557,20 +557,29 @@ pub const fn gsp_classes_for_profile(
         ArchFamily::Ada => Some(GspArchClasses {
             gpfifo: 0xc56f,
             compute: 0xc9c0,
-            copy_engine: 0xc8b5,
+            copy_engine: 0xc7b5,
         }),
         ArchFamily::Hopper => Some(GspArchClasses {
             gpfifo: 0xc86f,
             compute: 0xcbc0,
             copy_engine: 0xc8b5,
         }),
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            Some(GspArchClasses {
-                gpfifo: 0xc96f,
-                compute: 0xcdc0,
-                copy_engine: 0xc9b5,
-            })
-        }
+        ArchFamily::Blackwell1 => Some(GspArchClasses {
+            gpfifo: 0xc96f,
+            compute: 0xcdc0,
+            copy_engine: 0xc9b5,
+        }),
+        ArchFamily::Blackwell2 => Some(GspArchClasses {
+            // Discrete Blackwell GB202..GB207 (`_nv030498rm`, matching `chip_arch::arch_classes`).
+            gpfifo: 0xca6f,
+            compute: 0xcec0,
+            copy_engine: 0xcab5,
+        }),
+        ArchFamily::Rubin => Some(GspArchClasses {
+            gpfifo: 0xcb6f,
+            compute: 0xcfc0,
+            copy_engine: 0xcbb5,
+        }),
         _ => None,
     }
 }
@@ -1562,7 +1571,9 @@ mod tests {
         assert_eq!(gsp_classes_for_profile(&ga102).unwrap().compute, 0xc7c0);
         assert_eq!(gsp_classes_for_profile(&ad102).unwrap().compute, 0xc9c0);
         assert_eq!(gsp_classes_for_profile(&gh100).unwrap().compute, 0xcbc0);
-        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().compute, 0xcdc0);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().compute, 0xcec0);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().gpfifo, 0xca6f);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().copy_engine, 0xcab5);
 
         for fam in [
             ArchFamily::Turing,
@@ -2501,5 +2512,21 @@ impl GspSrMeta {
         out[16..24].copy_from_slice(&self.sysmem_addr_of_suspend_resume_data.to_le_bytes());
         out[24..32].copy_from_slice(&self.size_of_suspend_resume_data.to_le_bytes());
         Some(32)
+    }
+}
+
+#[cfg(test)]
+mod ada_class_tests {
+    use super::*;
+    use crate::gpu::chip_arch::{profile_for, ArchFamily};
+
+    #[test]
+    fn ada_gsp_classes_match_chip_arch_ampere_dma_copy_b() {
+        let ad102 = profile_for(0x19, 0x2).expect("AD102 profile");
+        assert_eq!(ad102.family, ArchFamily::Ada);
+        let cls = gsp_classes_for_profile(&ad102).expect("Ada GSP classes");
+        assert_eq!(cls.gpfifo, 0xc56f);
+        assert_eq!(cls.compute, 0xc9c0);
+        assert_eq!(cls.copy_engine, 0xc7b5);
     }
 }
