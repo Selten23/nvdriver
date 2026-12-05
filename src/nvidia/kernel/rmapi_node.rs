@@ -2273,6 +2273,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     vram_probed: bool,
     graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+    golden_image: Option<&[u8]>,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     unsafe {
@@ -2315,6 +2316,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             vram_probed,
             graphics,
+            golden_image,
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);

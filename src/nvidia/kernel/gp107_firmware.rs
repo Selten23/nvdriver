@@ -124,7 +124,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_registry_unlock(flags: usize);
 }
 
-struct ImageBuffer {
+pub(crate) struct ImageBuffer {
     ptr: NonNull<u8>,
     size: usize,
 }
@@ -138,7 +138,7 @@ impl ImageBuffer {
         })
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 
@@ -1921,7 +1921,7 @@ fn verify_context_transfer(
     channel: &ScratchChannel,
     main_bytes: usize,
     graphics: &PascalGraphics<'_>,
-) -> Result<(), i32> {
+) -> Result<ImageBuffer, i32> {
     use nv_rs_core::gpu::gr_fecs_start::FECS_HOST_INTERRUPT_ENABLE;
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
@@ -1983,7 +1983,7 @@ fn verify_context_reuse(
     channel: &ScratchChannel,
     main_bytes: usize,
     graphics: &PascalGraphics<'_>,
-) -> Result<(), i32> {
+) -> Result<ImageBuffer, i32> {
     const REUSE_INSTANCE_OFFSET: u64 = 0x20000;
     const PUSH_OFFSET: u64 = 0x40000;
     const OUTPUT_OFFSET: u64 = 0x41000;
@@ -2067,7 +2067,7 @@ fn verify_context_reuse(
     submit_context_probe(aperture, channel, instance, output, MARKER)?;
     check_image(aperture, image, original.bytes())?;
     unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00bf, MARKER) };
-    Ok(())
+    Ok(original)
 }
 
 #[inline(never)]
@@ -2348,10 +2348,10 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &PascalGraphics<'_>,
-        run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
+        run: impl FnOnce(&Gp107RuntimeResources, Option<ImageBuffer>) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, _| {
-            run(resources)
+        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, golden, _, _| {
+            run(resources, golden)
         })
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2369,12 +2369,18 @@ impl PreparedFirmware {
         graphics: &PascalGraphics<'_>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
+            Option<ImageBuffer>,
             Option<&mut Gp100Hold<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, hold| {
-            run(resources, hold)
-        })
+        self.run_runtime_inner(
+            lease,
+            shadow,
+            fb_bytes,
+            graphics,
+            None,
+            |resources, golden, _, hold| run(resources, golden, hold),
+        )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
         })
@@ -2390,6 +2396,7 @@ impl PreparedFirmware {
         board: &RuntimeClockBoard,
         run: impl FnOnce(
             &Gp107RuntimeResources,
+            Option<ImageBuffer>,
             &mut RuntimeClockControl<'_, '_>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
@@ -2399,8 +2406,8 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             Some(board),
-            |resources, control, _| {
-                run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?)
+            |resources, golden, control, _| {
+                run(resources, golden, control.ok_or(Gp107RuntimeError::Clean(-5))?)
             },
         )
     }
@@ -2415,6 +2422,7 @@ impl PreparedFirmware {
         board: Option<&RuntimeClockBoard>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
+            Option<ImageBuffer>,
             Option<&mut RuntimeClockControl<'_, '_>>,
             Option<&mut Gp100Hold<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
@@ -2433,35 +2441,21 @@ impl PreparedFirmware {
             None
         };
         let mut aperture = Aperture::open(&mut guard).map_err(Fatal)?;
-        let staged = core::mem::ManuallyDrop::new(ActiveAcrCycle::prepare(
-            self,
-            &mut aperture,
-            shadow,
-            fb_bytes,
-            owner_lease,
-            pmu_baseline,
-            graphics.layout(),
-        ));
-        let cycle = match &*staged {
-            Ok(cycle) => unsafe {
-                unsafe extern "C" {
-                    fn nv_rs_copy_owned(
-                        destination: *mut c_void,
-                        source: *const c_void,
-                        bytes: usize,
-                    );
-                }
-                // Move the owner into the aligned allocation without emitting a
-                // Rust memcpy through the GOT. The source is not dropped.
-                nv_rs_copy_owned(
-                    owner.cast(),
-                    (cycle as *const ActiveAcrCycle).cast(),
-                    core::mem::size_of::<ActiveAcrCycle>(),
-                );
-                &mut *owner
-            },
-            Err(error) => return aperture.close().map_err(Fatal).and(Err(*error)),
-        };
+        if let Err(error) = unsafe {
+            ActiveAcrCycle::prepare_into(
+                owner,
+                self,
+                &mut aperture,
+                shadow,
+                fb_bytes,
+                owner_lease,
+                pmu_baseline,
+                graphics.layout(),
+            )
+        } {
+            return aperture.close().map_err(Fatal).and(Err(error));
+        }
+        let cycle = unsafe { &mut *owner };
 
         let started = cycle.start(&mut aperture, graphics, board);
         let early_failure = match started {
@@ -2502,12 +2496,13 @@ impl PreparedFirmware {
                         aperture_lost: false,
                     })
                 });
+                let golden = cycle.state.golden_image.take();
                 let mut hold = cycle.rtos.as_mut().map(|rtos| Gp100Hold {
                     lease,
                     rtos: rtos.get(),
                     aperture_lost: false,
                 });
-                let result = run(&resources, control.as_mut(), hold.as_mut());
+                let result = run(&resources, golden, control.as_mut(), hold.as_mut());
                 aperture_lost = control.is_some_and(|control| control.aperture_lost)
                     || hold.is_some_and(|hold| hold.aperture_lost);
                 result
@@ -2560,6 +2555,48 @@ struct ActiveAcrCycle {
 }
 
 impl ActiveAcrCycle {
+    #[inline(never)]
+    unsafe fn prepare_into(
+        owner: *mut Self,
+        firmware: PreparedFirmware,
+        aperture: &mut Aperture<'_>,
+        shadow: u64,
+        fb_bytes: u64,
+        owner_lease: GpuLease,
+        pmu_baseline: Option<[u32; 10]>,
+        layout: ScratchLayout,
+    ) -> Result<(), Gp107ClockRunError> {
+        let staged = core::mem::ManuallyDrop::new(Self::prepare(
+            firmware,
+            aperture,
+            shadow,
+            fb_bytes,
+            owner_lease,
+            pmu_baseline,
+            layout,
+        ));
+        match &*staged {
+            Ok(cycle) => unsafe {
+                unsafe extern "C" {
+                    fn nv_rs_copy_owned(
+                        destination: *mut c_void,
+                        source: *const c_void,
+                        bytes: usize,
+                    );
+                }
+                // Move the owner into the aligned allocation without emitting a
+                // Rust memcpy through the GOT. The source is not dropped.
+                nv_rs_copy_owned(
+                    owner.cast(),
+                    (cycle as *const ActiveAcrCycle).cast(),
+                    core::mem::size_of::<ActiveAcrCycle>(),
+                );
+                Ok(())
+            },
+            Err(error) => Err(*error),
+        }
+    }
+
     #[inline(never)]
     fn prepare(
         firmware: PreparedFirmware,
@@ -2949,6 +2986,8 @@ struct AcrState {
     touched_vram: bool,
     graphics_state: Option<u32>,
     channel: Option<ScratchChannel>,
+    /// Host-RAM copy of the verified golden GR context image (see `LiveEngine::golden_shadow`).
+    golden_image: Option<ImageBuffer>,
     /// Bytes of the saved FECS main context image (usize-sized values cost the cycle's frame
     /// 8 bytes; the image is far below 4 GiB).
     context_bytes: u32,
@@ -3083,7 +3122,9 @@ fn start_graphics(
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
-    verify_context_transfer(aperture, channel, main_bytes, graphics)?;
+    state.golden_image = Some(verify_context_transfer(
+        aperture, channel, main_bytes, graphics,
+    )?);
     state.context_bytes = main_bytes as u32;
     Ok(())
 }

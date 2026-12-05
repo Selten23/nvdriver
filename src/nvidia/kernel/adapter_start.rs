@@ -2352,6 +2352,7 @@ fn serve_gp107_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
     hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
@@ -2360,7 +2361,13 @@ fn serve_gp107_runtime(
     unsafe {
         let _api = ApiGuard::acquire();
         if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
-            lease, profile, resources.template_bytes, fb_bytes, true, Some(resources),
+            lease,
+            profile,
+            resources.template_bytes,
+            fb_bytes,
+            true,
+            Some(resources),
+            golden.as_ref().map(|buf| buf.bytes()),
         ) {
             return if crate::rmapi_node::legacy_bar1_retained(pci) {
                 Err(Gp107RuntimeError::Uncertain(error))
@@ -2374,6 +2381,7 @@ fn serve_gp107_runtime(
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
         }
+        drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
         let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
@@ -2441,9 +2449,22 @@ fn try_gp107_runtime_clock(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime_with_clock(
-        lease, shadow, fb_bytes, graphics, &board,
-        |resources, clock| {
-            serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, Some(clock), None)
+        lease,
+        shadow,
+        fb_bytes,
+        graphics,
+        &board,
+        |resources, golden, clock| {
+            serve_gp107_runtime(
+                lease,
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                Some(clock),
+                None,
+            )
         },
     );
     note_gp107_retirement(pci);
@@ -2515,8 +2536,17 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, None, None)
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
+        serve_gp107_runtime(
+            lease,
+            pci,
+            profile,
+            fb_bytes,
+            resources,
+            golden,
+            None,
+            None,
+        )
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -2773,14 +2803,28 @@ fn try_gp100_signed_runtime(
         tune_gp100_hbm(lease, pci, &mut guard)?;
         note_gp100_copy_engines(pci, &mut guard);
     }
-    let result = firmware.run_runtime_gp100(lease, shadow, fb_bytes, &graphics, |resources, hold| {
+    let result = firmware.run_runtime_gp100(
+        lease,
+        shadow,
+        fb_bytes,
+        &graphics,
+        |resources, golden, hold| {
         // The SM order gp100_gr programmed, for the 0x2080121b answer; under the RM API lock,
         // as serve_gp107_runtime activates the node.
         unsafe {
             let _api = ApiGuard::acquire();
             crate::rmapi_node::publish_gp100_pes_masks(pci, gp100.pes_masks());
         }
-        serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, None, hold)
+        serve_gp107_runtime(
+            lease,
+            pci,
+            profile,
+            fb_bytes,
+            resources,
+            golden,
+            None,
+            hold,
+        )
     });
     note_gp107_retirement(pci);
     let restored = restore_gp100_hbm_after_runtime(lease, pci);
@@ -3059,6 +3103,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                None,
                 None,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
