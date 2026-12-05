@@ -98,6 +98,19 @@ class DualStagingTests(unittest.TestCase):
         self.assertEqual(plan.count("-device"), 2)
         self.assertIn("pascal_card_devices=gp100:0x15f8", plan[-1])
 
+    def test_gp100_plans_stage_the_stock_cold_post(self):
+        # The GP100 first open needs pascal_gp100_cold_post=1: without it the driver's ACR
+        # note 4c470026 stays 0 and the open ends in Err(-19). A GP104-only plan carries no
+        # gp100 option at all, and the flag is an option of its own, not a substring.
+        for cards, bdfs in (("gp100", [P100]), (CARDS, [P100, P104])):
+            plan = prepare.qemu_plan(Path("/scratch/staged"), Path("/bin/qemu"),
+                                     cards, bdfs, Path("/llama"))
+            self.assertIn("pascal_gp100_cold_post=1", plan[-1].split())
+        p104 = prepare.qemu_plan(Path("/scratch/staged"), Path("/bin/qemu"),
+                                 "gp104", P104, Path("/llama"))
+        self.assertNotIn("pascal_gp100_cold_post=1", p104[-1].split())
+        self.assertIn("pascal_card_devices=gp104:0x1b87", p104[-1])
+
     def test_card_count_must_match_host_bdf_count(self):
         # The plan builder emits exactly one port per BDF it is given; staging is
         # what refuses a plan whose BDF count does not match the staged cards.

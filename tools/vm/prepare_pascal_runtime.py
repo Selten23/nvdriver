@@ -68,10 +68,14 @@ def qemu_plan(out, qemu, cards, host_bdfs, llama_dir):
     args[share - 1:share + 1] = [
         "-virtfs", f"local,path={llama_dir},mount_tag=llama,security_model=none,readonly=on",
     ]
-    args[-1] += (
-        " pascal_runtime_smoke_guest=1 firmware_class.path=/kmods"
-        f" pascal_card_devices={fmt_cards((card, CARDS[card]) for card in cards)}"
-    )
+    options = ["pascal_runtime_smoke_guest=1", "firmware_class.path=/kmods"]
+    if "gp100" in cards:
+        # The stock GP100 cold post has to run during the first open: without the flag the
+        # driver reads the ACR note 4c470026 as 0, keeps fb_bytes at 0 and refuses the open
+        # with Err(-19). Staging it here is what makes a generated plan runnable as written.
+        options.append("pascal_gp100_cold_post=1")
+    options.append(f"pascal_card_devices={fmt_cards((card, CARDS[card]) for card in cards)}")
+    args[-1] += " " + " ".join(options)
     return args
 
 
@@ -110,8 +114,19 @@ def launcher(args, out, cards, expected, host_bdfs):
     return "\n".join(lines)
 
 
-def require_gp104_sec2_loader(path):
-    # The kernel still validates the complete pack when it loads it.
+def require_gp104_loaders(path):
+    # The kernel still validates the complete pack when it loads it. Two bundles are read by
+    # descriptor during the first open: the SEC2 signed image bootstrap (0x011401D8) and, since
+    # the GP104 Devinit runs before framebuffer discovery, the stock 580.178.04 PMU boot loader
+    # (0x011432E0: descriptors 0x114FB00/0x114FB18, the two records
+    # `acr_unload::{LOADER_HEADER, LOADER_CODE}` select and
+    # tools/check_gp104_cold_stock_loader.py requires). A container extracted before that bundle
+    # was added to `tools/extract_gv100_firmware.py` carries the SEC2 pair only, and the first
+    # open then fails inside `devinit_bringup::gp104_cold_post` before its first note.
+    required = {
+        "SEC2 loader": {(0x011401D8, 0x12), (0x011401D8, 0x23)},
+        "Devinit PMU boot loader": {(0x011432E0, 0x12), (0x011432E0, 0x23)},
+    }
     with path.open("rb") as stream:
         header = stream.read(48)
         if len(header) != 48 or header[:8] != b"NVRSFW01":
@@ -124,14 +139,15 @@ def require_gp104_sec2_loader(path):
             raise SystemExit("refused: truncated GP104 firmware record table")
         file_size = os.fstat(stream.fileno()).st_size
     data_start = 48 + len(table)
-    required = {0x12, 0x23}
     for record in range(0, len(table), 64):
         _, bundle, tag, _, stored, _, offset, _ = struct.unpack_from("<8I", table, record)
-        if (bundle == 0x011401D8 and tag in required and stored
-                and data_start <= offset <= file_size - stored):
-            required.remove(tag)
-    if required:
-        raise SystemExit("refused: GP104 firmware pack lacks the SEC2 loader or its metadata")
+        if not stored or not data_start <= offset <= file_size - stored:
+            continue
+        for missing in required.values():
+            missing.discard((bundle, tag))
+    for name, missing in required.items():
+        if missing:
+            raise SystemExit(f"refused: GP104 firmware pack lacks the {name}")
 
 
 def require_host_card(card, bdf):
@@ -174,7 +190,7 @@ def prepare(args):
             snapshots[card] = Path(work) / FIRMWARE[card]
             shutil.copyfile(args.firmware, snapshots[card])
             if card == "gp104":
-                require_gp104_sec2_loader(snapshots[card])
+                require_gp104_loaders(snapshots[card])
         vermagic = subprocess.check_output(["modinfo", "-F", "vermagic", snapshot], text=True)
         if vermagic.split()[0] != os.uname().release:
             raise SystemExit("refused: module and guest kernel release differ")
