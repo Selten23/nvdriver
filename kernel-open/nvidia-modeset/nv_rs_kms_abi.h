@@ -251,10 +251,11 @@ struct nv_rs_kms_ops {
 	bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter);
 
-	int (*grant_permissions)(struct nv_rs_kms_device *dev,
+	int (*grant_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				 s32 fd, u32 dpy_id, u32 type);
-	int (*revoke_permissions)(struct nv_rs_kms_device *dev,
+	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
+	void (*release_issuer_permissions)(u64 issuer_id);
 };
 
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);

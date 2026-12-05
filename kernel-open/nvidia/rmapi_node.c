@@ -804,7 +804,7 @@ MODULE_PARM_DESC(strict_version_check,
 #endif
 
 extern bool nv_rs_sysmem_pool_push(void *page);
-extern void *nv_rs_sysmem_pool_pop(void);
+extern u32 nv_rs_sysmem_pool_pop_batch(struct page **out, u32 limit);
 extern void *nv_rs_sysmem_pool_pop_for_trim(u64 retain_pages);
 extern u64 nv_rs_sysmem_pool_len(void);
 extern void nv_rs_sysmem_pool_release_storage(void);
@@ -1734,16 +1734,16 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-static struct page *nv_rs_sysmem_pool_pop_page(void)
+static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
 {
-    struct page *page;
+    u32 count, i;
 
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    page = (struct page *)nv_rs_sysmem_pool_pop();
+    count = nv_rs_sysmem_pool_pop_batch(pages, limit);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (page)
-        clear_highpage(page);
-    return page;
+    for (i = 0; i < count; i++)
+        clear_highpage(pages[i]);
+    return count;
 }
 
 static void nv_rs_sysmem_pool_push_page(struct page *page)
@@ -2571,16 +2571,23 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
     } else {
-        for (index = 0; index < count; index++) {
-            alloc->pages[index] = nv_rs_sysmem_pool_pop_page();
-            if (!alloc->pages[index])
-                alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        for (index = 0; index < count;) {
+            u32 limit = min_t(u64, count - index, 32);
+            u32 pooled = nv_rs_sysmem_pool_pop_pages(&alloc->pages[index], limit);
+
+            index += pooled;
+            if (pooled == limit)
+                continue;
+            /* The pool was exhausted at this acquisition. Allocate one fresh
+             * zeroed page, then retry the pool (it may refill concurrently). */
+            alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
             if (!alloc->pages[index]) {
                 while (index--)
                     __free_page(alloc->pages[index]);
                 kvfree(alloc);
                 return NV_RS_STATUS_NO_MEMORY;
             }
+            index++;
         }
     }
     alloc->count = count;

@@ -1234,6 +1234,8 @@ extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 
 					      u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
 						   u64 *out_pages_count);
+extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
+						u64 nvkms_params_ptr, u64 nvkms_params_size);
 
 static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
@@ -1502,6 +1504,7 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	struct drm_gem_object *obj;
 	struct nv_rs_gem_object *nv_gem;
 	u32 export_fd = 0;
+	u32 obj_type;
 	int idx, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -1516,10 +1519,25 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		return -ENOENT;
 	}
 	nv_gem = to_nv_gem(obj);
-	if (nv_gem->kind != NV_RS_GEM_DMABUF) {
-		ret = -EINVAL;
-		goto out;
+	switch (nv_gem->kind) {
+	case NV_RS_GEM_NVKMS:
+		obj_type = NV_GEM_OBJECT_NVKMS;
+		break;
+	case NV_RS_GEM_DMABUF:
+		obj_type = NV_GEM_OBJECT_DMABUF;
+		break;
+	case NV_RS_GEM_USERMEMORY:
+		obj_type = NV_GEM_OBJECT_USERMEMORY;
+		break;
+	default:
+		obj_type = NV_GEM_OBJECT_UNKNOWN;
+		break;
 	}
+
+	ret = nv_rs_drm_validate_gem_export_dmabuf(modeset ? 1 : 0, p->__pad, obj_type,
+						   p->nvkms_params_ptr, p->nvkms_params_size);
+	if (ret)
+		goto out;
 	if (!p->nvkms_params_ptr || p->nvkms_params_size != sizeof(u32) ||
 	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl ||
 	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1))) {
@@ -2030,11 +2048,10 @@ static int nv_rs_ioctl_get_crtc_crc32(struct drm_device *dev, void *data,
 		ret = -ENOENT;
 		goto out_exit;
 	}
-	if (nv_kms.get_crc32(nv_dev->kms_dev, to_nv_crtc(crtc)->head,
-			     &comp, &rg, &out) != 0) {
-		ret = -EIO;
+	ret = nv_kms.get_crc32(nv_dev->kms_dev, to_nv_crtc(crtc)->head,
+			       &comp, &rg, &out);
+	if (ret != 0)
 		goto out_exit;
-	}
 	p->crc32 = comp;
 out_exit:
 	drm_dev_exit(idx);
@@ -2048,7 +2065,7 @@ static int nv_rs_ioctl_get_crtc_crc32_v2(struct drm_device *dev, void *data,
 	struct drm_nvidia_get_crtc_crc32_v2_params *p = data;
 	struct drm_crtc *crtc;
 	u32 comp = 0, rg = 0, out = 0;
-	int idx, ret = 0;
+	int idx, ret = 0, crc_rc;
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
@@ -2061,18 +2078,19 @@ static int nv_rs_ioctl_get_crtc_crc32_v2(struct drm_device *dev, void *data,
 		ret = -ENOENT;
 		goto out_exit;
 	}
-	if (nv_kms.get_crc32(nv_dev->kms_dev, to_nv_crtc(crtc)->head,
-			     &comp, &rg, &out) != 0) {
-		ret = -EIO;
-		goto out_exit;
-	}
 	memset(&p->crc32, 0, sizeof(p->crc32));
-	p->crc32.compositorCrc32.value = comp;
-	p->crc32.compositorCrc32.supported = 1;
-	p->crc32.rasterGeneratorCrc32.value = rg;
-	p->crc32.rasterGeneratorCrc32.supported = 1;
-	p->crc32.outputCrc32.value = out;
-	p->crc32.outputCrc32.supported = 1;
+	crc_rc = nv_kms.get_crc32(nv_dev->kms_dev, to_nv_crtc(crtc)->head,
+				  &comp, &rg, &out);
+	if (crc_rc == 0) {
+		p->crc32.compositorCrc32.value = comp;
+		p->crc32.compositorCrc32.supported = 1;
+		p->crc32.rasterGeneratorCrc32.value = rg;
+		p->crc32.rasterGeneratorCrc32.supported = 1;
+		p->crc32.outputCrc32.value = out;
+		p->crc32.outputCrc32.supported = 1;
+	} else if (crc_rc != -EOPNOTSUPP) {
+		ret = crc_rc;
+	}
 out_exit:
 	drm_dev_exit(idx);
 	return ret;
@@ -2132,21 +2150,36 @@ out_exit:
 	return ret;
 }
 
+static u64 nv_rs_drm_issuer_id(struct drm_file *file_priv)
+{
+	struct nv_rs_drm_file_priv *fp = file_priv ? file_priv->driver_priv : NULL;
+
+	if (!fp || fp->unique_id == 0)
+		return 0;
+	/* Bit 63 separates DRM file issuer IDs from NVKMS kernel file pointer IDs. */
+	return (1ULL << 63) | fp->unique_id;
+}
+
 static int nv_rs_ioctl_grant_permissions(struct drm_device *dev, void *data,
 					 struct drm_file *file_priv)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_grant_permissions_params *p = data;
+	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 	int idx, ret;
 
-	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	if (!modeset || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	ret = nv_kms.grant_permissions(nv_dev->kms_dev, p->fd, p->dpyId, p->type);
+	if (!issuer_id) {
+		ret = -EINVAL;
+		goto out_exit;
+	}
+	ret = nv_kms.grant_permissions(nv_dev->kms_dev, issuer_id,
+				       p->fd, p->dpyId, p->type);
 out_exit:
 	drm_dev_exit(idx);
 	return ret;
@@ -2157,16 +2190,21 @@ static int nv_rs_ioctl_revoke_permissions(struct drm_device *dev, void *data,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_revoke_permissions_params *p = data;
+	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 	int idx, ret;
 
-	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	if (!modeset || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	ret = nv_kms.revoke_permissions(nv_dev->kms_dev, p->dpyId, p->type);
+	if (!issuer_id) {
+		ret = -EINVAL;
+		goto out_exit;
+	}
+	ret = nv_kms.revoke_permissions(nv_dev->kms_dev, issuer_id,
+					p->dpyId, p->type);
 out_exit:
 	drm_dev_exit(idx);
 	return ret;
@@ -2443,6 +2481,9 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
+		return -EINVAL;
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!crtc_state)
 		return 0;
@@ -2513,6 +2554,25 @@ static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 		nv_kms.disable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
 }
 
+static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
+				   nv_rs_drm_atomic_state_t *state)
+{
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (!crtc_state)
+		return 0;
+	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
+		return -EINVAL;
+	if (!crtc_state->enable)
+		return 0;
+	if (crtc_state->active &&
+	    (crtc_state->adjusted_mode.hdisplay == 0 ||
+	     crtc_state->adjusted_mode.vdisplay == 0 ||
+	     crtc_state->adjusted_mode.clock == 0))
+		return -EINVAL;
+	return 0;
+}
+
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
@@ -2527,6 +2587,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
+	/* Detach scanout window and wait for Core UPDATE completion before
+	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	if (nv_dev->kms_dev) {
 		int rc = 0, tries;
 
@@ -2632,18 +2694,19 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 	}
 
-	if (crtc->state && crtc->state->event) {
+	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
+			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
+			drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		crtc_state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
 
 static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
+	.atomic_check   = nv_rs_crtc_atomic_check,
 	.atomic_enable  = nv_rs_crtc_atomic_enable,
 	.atomic_disable = nv_rs_crtc_atomic_disable,
 	.atomic_flush   = nv_rs_crtc_atomic_flush,
@@ -2853,8 +2916,20 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		goto err_cleanup;
 	}
 	if (nv_dev->kms_dev) {
-		(void)nv_kms.query_connectors(nv_dev->kms_dev, conns,
-					      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+		u32 attempt;
+
+		ret = -EIO;
+		for (attempt = 0; attempt < 3; attempt++) {
+			ret = nv_kms.query_connectors(nv_dev->kms_dev, conns,
+						      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+			if (ret == 0)
+				break;
+			usleep_range(5000, 10000);
+		}
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
 	}
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
@@ -2929,7 +3004,11 @@ static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 
 static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
 {
+	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
+
 	(void)dev;
+	if (issuer_id && nv_kms.release_issuer_permissions)
+		nv_kms.release_issuer_permissions(issuer_id);
 	kfree(file_priv->driver_priv);
 	file_priv->driver_priv = NULL;
 }

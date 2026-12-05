@@ -985,14 +985,26 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
     }
 }
 
-/// Pops the hottest (most recently pooled) `struct page *`, or NULL if empty.
+/// Transfers up to 32 hottest pages into caller-owned output storage.
+/// The C caller holds the pool mutex and clears every returned page outside it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_pool_pop() -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(
+    out: *mut *mut c_void,
+    limit: u32,
+) -> u32 {
+    if out.is_null() || limit == 0 || limit > 32 {
+        return 0;
+    }
     let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL_SLOTS) };
-    let page = pool.pop_hot(slots.as_mut_slice()).unwrap_or(0);
+    let mut written = 0;
+    let count = pool.pop_hot_batch(slots.as_mut_slice(), limit as usize, |page| {
+        // SAFETY: caller supplies limit writable page-pointer slots.
+        unsafe { out.add(written).write(page as *mut c_void) };
+        written += 1;
+    });
     SYSMEM_POOL_LEN.store(pool.len() as u64, Ordering::Release);
-    page as *mut c_void
+    count as u32
 }
 
 /// Evicts one coldest `struct page *` while pooled count exceeds `retain_pages`, or NULL.
@@ -1261,19 +1273,21 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
     }
 }
 
+/// Drain a bounded batch of initialized output records under the existing
+/// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_any(out: *mut UvmCpuDmaRecord) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
+    out: *mut UvmCpuDmaRecord,
+    capacity: u32,
+) -> u32 {
+    if out.is_null() || capacity == 0 || capacity > 16 {
+        return 0;
+    }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match ledger.pop_any(slots.as_mut_slice()) {
-        Some(rec) => {
-            if !out.is_null() {
-                unsafe { *out = rec };
-            }
-            true
-        }
-        None => false,
-    }
+    // SAFETY: the C caller supplies capacity initialized, exclusive records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
+    ledger.pop_batch(slots.as_mut_slice(), out) as u32
 }
 
 #[unsafe(no_mangle)]
