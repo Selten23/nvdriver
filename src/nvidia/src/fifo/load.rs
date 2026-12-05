@@ -178,7 +178,8 @@ pub const fn config(
 /// The request each of a runlist owner's buffers makes at InitLocked
 /// (_nv040400rm with the size of _nv040339rm): the channel count of the
 /// channel-id manager twice (channels and groups) times the entry size.
-/// Contiguous framebuffer memory with tag `RUNLIST_BUFFER_TAG`.
+/// Contiguous memory with tag `RUNLIST_BUFFER_TAG`: framebuffer on GV100;
+/// a zero-FB GPU (GV11B) has no framebuffer, so the descriptor is SYSMEM.
 pub const fn runlist_buffer_bytes(channels: u32) -> u64 {
     (channels as u64 * 2) * RUNLIST_ENTRY_BYTES
 }
@@ -186,8 +187,14 @@ pub const fn runlist_buffer_bytes(channels: u32) -> u64 {
 /// The buffer record of one runlist owner (the object _nv015974rm creates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Buffers {
-    /// Framebuffer addresses of the descriptors at +80 and +88.
+    /// Addresses of the descriptors at +80 and +88.
     pub address: [u64; BUFFERS_PER_RUNLIST],
+    /// Address space (descriptor +70) of both descriptors, as _nv028190rm
+    /// reads it: 2 framebuffer, 1 system memory.
+    pub address_space_70: u32,
+    /// Coherency (descriptor +7c) of both descriptors; for system memory, 0
+    /// selects the coherent and non-zero the non-coherent aperture.
+    pub coherency_7c: u32,
     /// +490: the buffer in use.
     pub current: u32,
     /// +4f8: entries in the buffer in use.
@@ -200,10 +207,22 @@ pub struct Buffers {
     pub byte_50c: bool,
 }
 impl Buffers {
-    /// The record as InitLocked leaves it (reports/gpu-fifo-load-original.json).
+    /// The record as InitLocked leaves it (reports/gpu-fifo-load-original.json)
+    /// for framebuffer descriptors, as on the traced GV100.
     pub const fn at_init(address: [u64; BUFFERS_PER_RUNLIST]) -> Self {
+        Self::at_init_in(address, 2, 0)
+    }
+    /// The same record for descriptors in the given address space (+70) and
+    /// coherency (+7c): the values of the caller's actual allocation.
+    pub const fn at_init_in(
+        address: [u64; BUFFERS_PER_RUNLIST],
+        address_space_70: u32,
+        coherency_7c: u32,
+    ) -> Self {
         Self {
             address,
+            address_space_70,
+            coherency_7c,
             current: 0,
             entries: 0,
             word_504: 0,
@@ -322,15 +341,17 @@ fn set_scheduling<S: Services>(
     Ok(NvStatus::OK)
 }
 
-/// OBJFIFO+3b0 _nv028192rm with _nv028190rm and +3b8 _nv028203rm for a
-/// framebuffer descriptor. The original ignores the result of _nv028190rm.
+/// OBJFIFO+3b0 _nv028192rm with _nv028190rm and +3b8 _nv028203rm. The
+/// aperture comes from the buffer descriptor's own address space and
+/// coherency (`context::Command::new`), so a SYSMEM runlist buffer is not
+/// programmed as framebuffer. The original ignores the result of _nv028190rm.
 fn submit<S: Services>(
     services: &mut S,
     inputs: &Inputs<'_>,
     reference: &mut lpwr::Reference,
     runlists: u32,
     runlist: u32,
-    address: u64,
+    descriptor: &context::Descriptor,
     entries: u32,
 ) -> Result<NvStatus, NvStatus> {
     restricted(services, &inputs.gpu, runlist)?;
@@ -338,13 +359,8 @@ fn submit<S: Services>(
         services.log(LOG_SUBMIT, 0x6b_4100)?;
         return Ok(TIMEOUT);
     }
+    let mut command = context::Command::new(descriptor, runlist as u8, runlists, entries)?;
     let held = reference.acquire(services)?;
-    let descriptor = context::Descriptor {
-        address,
-        address_space_70: 2,
-        coherency_7c: 0,
-    };
-    let mut command = context::Command::new(&descriptor, runlist as u8, runlists, entries)?;
     services.write_combine_flush()?;
     let policy = inputs.gpu.policy();
     // _nv028203rm asks again; the answer above was that it is not restricted.
@@ -407,10 +423,14 @@ fn stop_runlist<S: Services>(
         if buffers.byte_50c && buffers.word_504 != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        let address = *buffers
-            .address
-            .get(buffers.current as usize)
-            .ok_or(INVALID_STATE)?;
+        let descriptor = context::Descriptor {
+            address: *buffers
+                .address
+                .get(buffers.current as usize)
+                .ok_or(INVALID_STATE)?,
+            address_space_70: buffers.address_space_70,
+            coherency_7c: buffers.coherency_7c,
+        };
         // _nv015976rm: length 0.
         let first = submit(
             services,
@@ -418,7 +438,7 @@ fn stop_runlist<S: Services>(
             &mut state.lpwr,
             runlists,
             runlist,
-            address,
+            &descriptor,
             0,
         )?;
         if first != NvStatus::OK {
@@ -432,7 +452,7 @@ fn stop_runlist<S: Services>(
             &mut state.lpwr,
             runlists,
             runlist,
-            address,
+            &descriptor,
             buffers.entries,
         )?;
         if second != NvStatus::OK {

@@ -301,7 +301,11 @@ fn gv11b_patch_acr_desc_v1_fields() {
     }
     patch_acr_desc_v1(&mut f, &img, 0xf_1234_5000, 0x4600).unwrap();
     let desc = &f[d..d + ACR_DESC_V1_BYTES];
-    assert_eq!(get(desc, 0x210), 0xaaaa_aaaa, "wpr_region_id untouched");
+    assert_eq!(
+        get(desc, 0x210),
+        0xaaaa_aaaa,
+        "wpr_region_id untouched (nvgpu GV11B never writes it)"
+    );
     assert_eq!(get(desc, 0x214), 0);
     assert_eq!(get(desc, 0x218), 0xaaaa_aaaa, "mmu_memory_range untouched");
     assert_eq!(get(desc, 0x21c), 1);
@@ -416,7 +420,9 @@ fn gv11b_compose_wpr_blob_layout() {
         (fe.lsb_offset, fe.ucode_off, fe.bl_data_off, fe.flags),
         (0x2600, 0x3000, 0x4500, 0)
     );
-    assert_eq!((fe.app_code_size, fe.app_data_size), (0x1004, 0x204));
+    // lsb_header_v1 app sizes are 256-B aligned for FECS too
+    // (`lsf_gen_wpr_requirements`); only the BL descriptor keeps raw sizes.
+    assert_eq!((fe.app_code_size, fe.app_data_size), (0x1100, 0x300));
 
     // lsb_header_v1: 108-B sig, falcon_id overwritten, zero pad to 192, tail.
     let lsb = &out[0x2600..0x2600 + LSB_HEADER_V1_BYTES];
@@ -429,7 +435,7 @@ fn gv11b_compose_wpr_blob_layout() {
     let tail: Vec<u32> = (0..12).map(|i| get(lsb, 192 + i * 4)).collect();
     assert_eq!(
         tail,
-        [0x3000, 0x1200, 0x300, 0x100, 0x7e00, 0x4500, 0x100, 0x100, 0x1004, 0x1200, 0x204, 0]
+        [0x3000, 0x1200, 0x300, 0x100, 0x7e00, 0x4500, 0x100, 0x100, 0x1100, 0x1200, 0x300, 0]
     );
     assert_eq!(get(&out, 0x100 + 0x48), 3);
     assert_eq!(get(&out, 0x100 + 192 + 44), 8);
@@ -492,7 +498,15 @@ fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
     );
 
     let mut bad = fw_bytes(2);
-    bad.inst.pop();
+    bad.inst.clear();
+    let f = [ls(LsFalcon::Fecs, 0, &bad)];
+    assert_eq!(
+        compose_wpr_blob(&mut out, &f, &WPR),
+        Err(Error::InvalidFalcons)
+    );
+
+    let mut bad = fw_bytes(2);
+    bad.data.clear();
     let f = [ls(LsFalcon::Fecs, 0, &bad)];
     assert_eq!(
         compose_wpr_blob(&mut out, &f, &WPR),
@@ -534,6 +548,93 @@ fn gv11b_compose_wpr_blob_rejects_bad_inputs() {
     assert_eq!(
         compose_wpr_blob(&mut out, &one, &high),
         Err(Error::DmaOutOfRange)
+    );
+}
+
+/// Netlist FECS/GPCCS regions are not word multiples on real L4T images: the
+/// LSB tail rounds to 256 B, the BL descriptor keeps `app_resident_*` (raw for
+/// FECS, 256-B aligned for GPCCS) and the image pads with zeros.
+#[test]
+fn gv11b_compose_wpr_blob_variable_length_regions() {
+    let mut out = vec![0xeeu8; 0x5000];
+    let mut e = fw_bytes(2);
+    e.inst.resize(0x1002, 0xc2);
+    e.data.resize(0x201, 0xd2);
+    let f = [ls(LsFalcon::Fecs, 0x7e00, &e)];
+    let blob = compose_wpr_blob(&mut out, &f, &WPR).unwrap();
+    assert_eq!(blob.size, 0x2600);
+    let p = blob.lsb[0].unwrap();
+    assert_eq!((p.ucode_size, p.data_size), (0x1200, 0x300));
+    assert_eq!((p.app_code_size, p.app_data_size), (0x1100, 0x300));
+    let bl = p.bl_data_off as usize;
+    assert_eq!(get64(&out, bl + 0x24), WPR.start + 0x1100);
+    assert_eq!(get(&out, bl + 0x30), 0x1002);
+    assert_eq!(get64(&out, bl + 0x40), WPR.start + 0x2200);
+    assert_eq!(get(&out, bl + 0x48), 0x201);
+    assert!(out[0x1100..0x2102].iter().all(|b| *b == 0xc2));
+    assert!(out[0x2102..0x2200].iter().all(|b| *b == 0));
+    assert!(out[0x2200..0x2401].iter().all(|b| *b == 0xd2));
+    assert!(out[0x2401..0x2500].iter().all(|b| *b == 0));
+
+    let mut g = fw_bytes(3);
+    g.inst.resize(0x1002, 0xc3);
+    g.data.resize(0x201, 0xd3);
+    let f = [ls(LsFalcon::Gpccs, 0x3400, &g)];
+    let p = compose_wpr_blob(&mut out, &f, &WPR).unwrap().lsb[0].unwrap();
+    assert_eq!((p.app_code_size, p.app_data_size), (0x1100, 0x300));
+    let bl = p.bl_data_off as usize;
+    assert_eq!(get(&out, bl + 0x30), 0x1100);
+    assert_eq!(get(&out, bl + 0x48), 0x300);
+}
+
+#[test]
+fn gv11b_validate_nonwpr_blob() {
+    let below = WPR.start - 0x10_0000;
+    assert_eq!(validate_nonwpr_blob(below, 0x4600, &WPR), Ok(()));
+    assert_eq!(validate_nonwpr_blob(WPR.end, 0x4600, &WPR), Ok(()));
+    assert_eq!(
+        validate_nonwpr_blob(WPR.start - 0x4600, 0x4600, &WPR),
+        Ok(())
+    );
+    assert_eq!(
+        validate_nonwpr_blob(WPR.start - 0x4000, 0x4600, &WPR),
+        Err(Error::InvalidWpr),
+        "blob tail inside WPR1"
+    );
+    assert_eq!(
+        validate_nonwpr_blob(WPR.start + 0x1000, 0x4600, &WPR),
+        Err(Error::InvalidWpr),
+        "blob inside WPR1"
+    );
+    assert_eq!(
+        validate_nonwpr_blob(WPR.end - 0x1000, 0x4600, &WPR),
+        Err(Error::InvalidWpr),
+        "blob head inside WPR1"
+    );
+    assert_eq!(
+        validate_nonwpr_blob(0x1000, (WPR.size() + 1) as u32, &WPR),
+        Err(Error::InvalidWpr),
+        "blob larger than WPR1"
+    );
+    assert_eq!(
+        validate_nonwpr_blob(below, 0, &WPR),
+        Err(Error::InvalidBounds)
+    );
+    assert_eq!(
+        validate_nonwpr_blob(0, 0x4600, &WPR),
+        Err(Error::InvalidBounds)
+    );
+    assert_eq!(
+        validate_nonwpr_blob((1 << 40) - 0x1000, 0x4600, &WPR),
+        Err(Error::DmaOutOfRange)
+    );
+    let unaligned = Wpr1 {
+        start: WPR.start + 0x1000,
+        end: WPR.end,
+    };
+    assert_eq!(
+        validate_nonwpr_blob(below, 0x4600, &unaligned),
+        Err(Error::InvalidWpr)
     );
 }
 

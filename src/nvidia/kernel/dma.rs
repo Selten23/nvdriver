@@ -1,5 +1,7 @@
 //! Linux coherent DMA backend for core::dma::Manager. Context creation requires
-//! a valid owned PCI lease; no adapter is constructed from a userspace address.
+//! a valid owned PCI lease or, for platform GPUs (Tegra194 GV11B), a live
+//! driver-bound `struct device`; no adapter is constructed from a userspace
+//! address.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::dma::{Backend, BackendError, Backing, DeviceMapping};
 #[repr(C)]
@@ -44,6 +46,7 @@ unsafe extern "C" {
     fn nv_rs_dma_flush_sysmem(context: *mut c_void, backing: *const RawBacking) -> i32;
 
     fn nv_rs_dma_context_create(pci: *mut c_void, bits: u32, result: *mut *mut c_void) -> i32;
+    fn nv_rs_dma_context_create_dev(dev: *mut c_void, bits: u32, result: *mut *mut c_void) -> i32;
     fn nv_rs_dma_read(
         ctx: *mut c_void,
         backing: *const RawBacking,
@@ -113,10 +116,14 @@ fn mapping(m: &DeviceMapping) -> RawMapping {
         bytes: m.bytes,
     }
 }
-/// Owns a C context holding its PCI lease. Use Manager::shutdown, then close.
-/// Dropping it open frees nothing: outstanding mappings must not be freed
-/// implicitly, because the device may still reach them. The drop reports the
-/// leak (allocations and the PCI reference stay) in the kernel log.
+const EINVAL: i32 = -22;
+const ENODEV: i32 = -19;
+const EIO: i32 = -5;
+/// Owns a C context holding its PCI lease or device reference. Use
+/// Manager::shutdown, then close. Dropping it open frees nothing: outstanding
+/// mappings must not be freed implicitly, because the device may still reach
+/// them. The drop reports the leak (allocations and the PCI lease or device
+/// reference stay) in the kernel log.
 pub struct LinuxDma {
     context: Option<NonNull<c_void>>,
 }
@@ -141,14 +148,33 @@ impl LinuxDma {
     pub unsafe fn from_owned_pci(pci: *mut c_void, bits: u32) -> Result<Self, BackendError> {
         unsafe {
             if pci.is_null() {
-                return Err(BackendError(-22));
+                return Err(BackendError(EINVAL));
             }
             let mut raw = core::ptr::null_mut();
             status(nv_rs_dma_context_create(pci, bits, &mut raw))?;
-            Ok(Self {
-                context: Some(NonNull::new(raw).ok_or(BackendError(-5))?),
-            })
+            Self::from_raw(raw)
         }
+    }
+    /// # Safety
+    /// `dev` must be a live `struct device` of a platform GPU bound to this
+    /// driver, with its DMA masks already negotiated and wide enough for
+    /// `bits`. C takes its own `get_device` reference, dropped on close. There
+    /// is no removal tracking: the owner closes the context before unbinding.
+    /// The caller keeps this module's code alive until close.
+    pub unsafe fn from_device(dev: *mut c_void, bits: u32) -> Result<Self, BackendError> {
+        unsafe {
+            if dev.is_null() {
+                return Err(BackendError(ENODEV));
+            }
+            let mut raw = core::ptr::null_mut();
+            status(nv_rs_dma_context_create_dev(dev, bits, &mut raw))?;
+            Self::from_raw(raw)
+        }
+    }
+    fn from_raw(raw: *mut c_void) -> Result<Self, BackendError> {
+        Ok(Self {
+            context: Some(NonNull::new(raw).ok_or(BackendError(EIO))?),
+        })
     }
     /// # Safety
     /// Caller must establish exclusive CPU ownership of the range or a verified
@@ -256,7 +282,7 @@ impl LinuxDma {
                 &mut bytes,
             ))?;
             if cpu.is_null() {
-                return Err(BackendError(-5));
+                return Err(BackendError(EIO));
             }
             Ok((cpu.cast::<u8>(), bytes as usize))
         }
@@ -267,7 +293,9 @@ impl LinuxDma {
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(b)) })
     }
     fn context(&self) -> Result<*mut c_void, BackendError> {
-        self.context.map(NonNull::as_ptr).ok_or(BackendError(-19))
+        self.context
+            .map(NonNull::as_ptr)
+            .ok_or(BackendError(ENODEV))
     }
     pub fn close_in_place(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;

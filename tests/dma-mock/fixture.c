@@ -41,6 +41,39 @@ static void shared_words(void)
 }
 static void capacity_and_generation(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b[64],other;struct nv_rs_dma_mapping m;for(unsigned i=0;i<64;i++)CHECK(nv_rs_dma_allocate(c,4096,4096,&b[i])==0);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==-ENOSPC);CHECK(nv_rs_dma_release(c,&b[0])==0);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==0);CHECK(other.token!=b[0].token);CHECK(nv_rs_dma_map(c,&b[0],&m)==-EINVAL);CHECK(nv_rs_dma_release(c,&other)==0);for(unsigned i=1;i<64;i++)CHECK(nv_rs_dma_release(c,&b[i])==0);atomic_store(&nv_rs_dma_next_token.value,S64_MAX);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==-ENOSPC);CHECK(nv_rs_dma_context_close(c)==0);}
 static void forced_close(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing a,b;struct nv_rs_dma_mapping m;unsigned freed=99,before=mock_live_allocations;CHECK(nv_rs_dma_allocate(c,4096,4096,&a)==0);CHECK(nv_rs_dma_allocate(c,8192,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);CHECK(nv_rs_dma_context_live(c)==2);CHECK(nv_rs_dma_context_close(c)==-EBUSY);CHECK(device.refs==2&&device.dma_users==1);nv_rs_dma_context_leaked(c);CHECK(mock_leak_reports==1&&mock_leak_reported_allocations==2);CHECK(mock_live_allocations==before+2);CHECK(nv_rs_dma_context_force_close(NULL,&freed)==-EINVAL);CHECK(nv_rs_dma_context_force_close(c,&freed)==0);CHECK(freed==2);CHECK(mock_live_allocations==before);CHECK(device.refs==1&&device.dma_users==0);c=open_context();CHECK(nv_rs_dma_context_force_close(c,NULL)==0);CHECK(device.refs==1&&device.dma_users==0);CHECK(nv_rs_dma_context_live(NULL)==0);}
+static void platform_device(void)
+{
+ struct device dev;
+ u64 mask=DMA_BIT_MASK(40);
+ struct nv_rs_dma_context *c=(void*)&dev;
+ struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;unsigned freed=99,before=mock_live_allocations;
+ memset(&dev,0,sizeof dev);dev.dma_mask=&mask;dev.coherent_dma_mask=mask;
+ CHECK(nv_rs_dma_context_create_dev(&dev,40,NULL)==-EINVAL);CHECK(dev.refs==0);
+ CHECK(nv_rs_dma_context_create_dev(NULL,40,&c)==-ENODEV);CHECK(c==NULL);
+ CHECK(nv_rs_dma_context_create_dev(&dev,0,&c)==-EINVAL);CHECK(c==NULL&&dev.refs==0);
+ CHECK(nv_rs_dma_context_create_dev(&dev,65,&c)==-EINVAL);CHECK(dev.refs==0);
+ CHECK(nv_rs_dma_context_create_dev(&dev,41,&c)==-ERANGE);CHECK(c==NULL&&dev.refs==0);
+ dev.coherent_dma_mask=DMA_BIT_MASK(32);
+ CHECK(nv_rs_dma_context_create_dev(&dev,40,&c)==-ERANGE);CHECK(dev.refs==0);
+ dev.coherent_dma_mask=mask;dev.dma_mask=NULL;
+ CHECK(nv_rs_dma_context_create_dev(&dev,40,&c)==-EINVAL);CHECK(dev.refs==0);
+ dev.dma_mask=&mask;
+ CHECK(nv_rs_dma_context_create_dev(&dev,40,&c)==0);CHECK(c!=NULL&&c->pci==NULL&&c->device==&dev&&dev.refs==1);
+ CHECK(device.refs==1&&device.dma_users==0);
+ /* A PCI removal elsewhere never affects a device-owned context. */
+ device.removed=true;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ CHECK(nv_rs_dma_write_word(c,&b,&m,0,0x1234)==0);
+ device.removed=false;
+ CHECK(nv_rs_dma_context_close(c)==-EBUSY);CHECK(dev.refs==1);
+ nv_rs_dma_context_leaked(c);CHECK(mock_leak_reported_allocations==1);
+ CHECK(nv_rs_dma_unmap(c,&b,&m)==0);CHECK(nv_rs_dma_release(c,&b)==0);
+ CHECK(nv_rs_dma_context_close(c)==0);CHECK(dev.refs==0&&mock_live_allocations==before);
+ CHECK(nv_rs_dma_context_create_dev(&dev,32,&c)==0);CHECK(dev.refs==1);
+ CHECK(nv_rs_dma_allocate(c,8192,4096,&b)==0);
+ CHECK(nv_rs_dma_context_force_close(c,&freed)==0);CHECK(freed==1&&dev.refs==0&&mock_live_allocations==before);
+ CHECK(device.refs==1&&device.dma_users==0);
+}
 static void atomic_compare_exchange_contract(void)
 {
  atomic64_t value;
@@ -53,4 +86,4 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

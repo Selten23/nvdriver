@@ -825,7 +825,9 @@ pub(crate) fn pre(
     // Belt-and-suspenders: never send remaining v1 pointer controls raw to GSP-RM even when
     // `nested` is empty (e.g. null-pointer / zero-count probe). Also keep host-only `_nv057857rm`
     // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
-    if matches!(cmd, 0x0080_1401 | 0x2080_8165) {
+    // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
+    // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
+    if matches!(cmd, 0x0080_1401 | 0x2080_8165 | 0x2080_183c) {
         return None;
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;

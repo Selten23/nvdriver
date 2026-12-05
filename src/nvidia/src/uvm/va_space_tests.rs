@@ -387,8 +387,8 @@ impl Backend for Mock {
 }
 
 /// Issue one request; returns `rmStatus` and the block as copied back.
-fn call(
-    file: &mut TestFile,
+fn call<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
     mock: &mut Mock,
     command: u32,
     fill: &[(usize, &[u8])],
@@ -396,9 +396,9 @@ fn call(
     call_in(&ENV, file, mock, command, fill)
 }
 
-fn call_in(
+fn call_in<const R: usize, const C: usize>(
     environment: &Environment,
-    file: &mut TestFile,
+    file: &mut File<R, C>,
     mock: &mut Mock,
     command: u32,
     fill: &[(usize, &[u8])],
@@ -417,7 +417,13 @@ fn call_in(
     (ioctl::get32(&block, route.status), block)
 }
 
-fn range(file: &mut TestFile, mock: &mut Mock, command: u32, base: u64, length: u64) -> u32 {
+fn range<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    command: u32,
+    base: u64,
+    length: u64,
+) -> u32 {
     call(
         file,
         mock,
@@ -436,8 +442,8 @@ fn attributes(uuid: &[u8; 16], types: [u32; 5]) -> Vec<u8> {
 }
 
 /// UVM_MAP_EXTERNAL_ALLOCATION with the given attribute entries.
-fn map(
-    file: &mut TestFile,
+fn map<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
     mock: &mut Mock,
     base: u64,
     length: u64,
@@ -485,7 +491,11 @@ fn pool(
     ioctl::get32(&block, route.status)
 }
 
-fn register_gpu(file: &mut TestFile, mock: &mut Mock, uuid: &[u8; 16]) -> (u32, Vec<u8>) {
+fn register_gpu<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    uuid: &[u8; 16],
+) -> (u32, Vec<u8>) {
     let fd = (-1i32).to_le_bytes();
     call(
         file,
@@ -495,7 +505,11 @@ fn register_gpu(file: &mut TestFile, mock: &mut Mock, uuid: &[u8; 16]) -> (u32, 
     )
 }
 
-fn register_va_space(file: &mut TestFile, mock: &mut Mock, uuid: &[u8; 16]) -> u32 {
+fn register_va_space<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    uuid: &[u8; 16],
+) -> u32 {
     let handles = [
         8u32.to_le_bytes(),
         0xc1d0_0001u32.to_le_bytes(),
@@ -553,7 +567,12 @@ fn unregister_channel(file: &mut TestFile, mock: &mut Mock, channel: u32) -> u32
 
 /// An initialized file with GPU A registered together with its GPU VA space.
 fn ready() -> (TestFile, Mock) {
-    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    ready_in()
+}
+
+/// [`ready`] at any capacity.
+fn ready_in<const R: usize, const C: usize>() -> (File<R, C>, Mock) {
+    let (mut file, mut mock) = (File::open(), Mock::default());
     assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
     assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
     assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
@@ -1936,9 +1955,9 @@ fn channels_follow_uvm_register_channel() {
     assert_eq!(
         extents,
         [
+            (0x2_0560_1000, 0x2_0560_3fff),
             (0x2_0562_0000, 0x2_0562_0fff),
-            (0x2_0563_0000, 0x2_0564_ffff),
-            (0x2_0560_1000, 0x2_0560_3fff)
+            (0x2_0563_0000, 0x2_0564_ffff)
         ]
     );
     // The second channel of the group reuses the ranges: nothing is mapped again, and its
@@ -4178,6 +4197,11 @@ fn external_object_finds_the_rm_memory_of_a_mapped_range() {
         file.external_object(0x2_0010_0000, 0x10_0000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x10_0000))
     );
+    // the last byte of the mapping
+    assert_eq!(
+        file.external_object(0x2_003f_ffff, 1),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x3f_ffff))
+    );
     // past the end, outside, empty, overflowing
     assert_eq!(file.external_object(0x2_003f_f000, 0x2000), None);
     assert_eq!(file.external_object(0x1000, 0x1000), None);
@@ -4234,5 +4258,422 @@ fn external_object_follows_a_split_mapping() {
     assert_eq!(
         file.external_object(0x2_0030_0000, 0x1000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
+    );
+}
+
+/// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU
+/// (`uvm_range_tree_t` order).
+fn checked_maps<const R: usize, const C: usize>(file: &File<R, C>) -> Vec<(u8, u64, u64, u64)> {
+    let maps = file.va_space().unwrap().external_maps();
+    for pair in maps.windows(2) {
+        let ((gpu, start, end, _), (next_gpu, next_start, _, _)) = (pair[0], pair[1]);
+        assert!((gpu, start) < (next_gpu, next_start), "unsorted: {pair:x?}");
+        assert!(gpu != next_gpu || end < next_start, "overlap: {pair:x?}");
+    }
+    maps
+}
+
+fn unmap_external<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    uuid: &[u8; 16],
+) -> u32 {
+    call(
+        file,
+        mock,
+        ioctl::UVM_UNMAP_EXTERNAL,
+        &[
+            (0, &base.to_le_bytes()),
+            (8, &length.to_le_bytes()),
+            (0x10, uuid),
+        ],
+    )
+    .0
+}
+
+/// The per-open file state is charged to the opener's memory cgroup, so a local user of
+/// the 0666 device cannot grow unaccounted kernel memory by opening it many times. The
+/// adapter allocates the handle and the file state in `nv_rs_uvm_open` (`uvm_node.c`).
+#[test]
+fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
+    assert!(adapter.contains("handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);"));
+    assert!(
+        adapter.contains("handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
+    );
+}
+
+/// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
+/// adapter's 4 MiB `kvzalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
+#[test]
+fn the_kernel_file_holds_more_than_4096_external_mappings() {
+    assert!(core::mem::size_of::<KernelFile<FILE_RANGES, FILE_CHANNELS>>() <= 4 << 20);
+    // A file at the kernel capacity is too large for the default test stack.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let (mut file, mut mock) = ready_in::<FILE_RANGES, 4>();
+            let (base, count) = (0x2_0000_0000u64, 9000u64);
+            let attrs = [attributes(&UUID_A, [0; 5])];
+            assert_eq!(
+                range(
+                    &mut file,
+                    &mut mock,
+                    ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                    base,
+                    count * PAGE_SIZE
+                ),
+                0
+            );
+            for i in 0..count {
+                let page = base + i * PAGE_SIZE;
+                assert_eq!(
+                    map(&mut file, &mut mock, page, PAGE_SIZE, &attrs, 1),
+                    0,
+                    "map {i}"
+                );
+                if i % 1024 == 0 {
+                    mock.taken();
+                }
+            }
+            assert_eq!(checked_maps(&file).len(), count as usize);
+            assert_eq!(
+                file.external_object(base + (count - 1) * PAGE_SIZE, PAGE_SIZE),
+                Some((0xc1d0_0001, 0x5c00_0052, 0))
+            );
+            mock.taken();
+            assert_eq!(
+                range(
+                    &mut file,
+                    &mut mock,
+                    ioctl::UVM_FREE,
+                    base,
+                    count * PAGE_SIZE
+                ),
+                0
+            );
+            assert_eq!(mock.taken().len(), count as usize);
+            assert!(checked_maps(&file).is_empty());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A partial UVM_UNMAP_EXTERNAL across three mappings trims the first, removes the middle
+/// one and trims the last (`uvm_ext_gpu_map_split`); GPU B's mapping of the same VA stays.
+#[test]
+fn a_partial_unmap_trims_and_splits_only_this_gpus_mappings() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let (a, b) = ([attributes(&UUID_A, [0; 5])], [attributes(&UUID_B, [0; 5])]);
+    let base = 0x2_0000_0000u64;
+    let page = |n: u64| base + n * PAGE_SIZE;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            32 * PAGE_SIZE
+        ),
+        0
+    );
+    // GPU B first, so its entry is stored before GPU A's would be by insertion order.
+    assert_eq!(map(&mut file, &mut mock, base, 12 * PAGE_SIZE, &b, 1), 0);
+    for first in [8, 0, 4] {
+        assert_eq!(
+            map(&mut file, &mut mock, page(first), 4 * PAGE_SIZE, &a, 1),
+            0
+        );
+    }
+    mock.taken();
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(2), 8 * PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200002000 2000",
+            "unmap_external 101 200004000 4000",
+            "unmap_external 101 200008000 2000",
+        ]
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, page(0), page(2) - 1, 0),
+            (0, page(10), page(12) - 1, 2 * PAGE_SIZE),
+            (1, page(0), page(12) - 1, 0),
+        ]
+    );
+    // A hole inside one mapping splits it in two.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(4), PAGE_SIZE, &UUID_B),
+        0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 102 200004000 1000"]);
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, page(0), page(2) - 1, 0),
+            (0, page(10), page(12) - 1, 2 * PAGE_SIZE),
+            (1, page(0), page(4) - 1, 0),
+            (1, page(5), page(12) - 1, 5 * PAGE_SIZE),
+        ]
+    );
+    // Freeing the range unmaps everything that is left.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 32 * PAGE_SIZE),
+        0
+    );
+    assert_eq!(mock.taken().len(), 4);
+    assert!(checked_maps(&file).is_empty());
+}
+
+/// Neighbours that end at `base - 1` or start at `end + 1` are not touched, a one-page
+/// overlap at either end trims, and a request outside the external range at either end is
+/// refused.
+#[test]
+fn external_map_overlap_and_refusal_at_both_ends() {
+    let (mut file, mut mock) = ready();
+    let a = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let page = |n: u64| base + n * PAGE_SIZE;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            16 * PAGE_SIZE
+        ),
+        0
+    );
+    for first in [0, 8, 4] {
+        assert_eq!(
+            map(&mut file, &mut mock, page(first), 4 * PAGE_SIZE, &a, 1),
+            0
+        );
+    }
+    mock.taken();
+    // Remapping [4, 8) exactly replaces only that mapping.
+    assert_eq!(map(&mut file, &mut mock, page(4), 4 * PAGE_SIZE, &a, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200004000 4000",
+            "map_external 101 5c000052 200004000 4000 0 0",
+        ]
+    );
+    // [3, 9) overlaps one page of each neighbour.
+    assert_eq!(map(&mut file, &mut mock, page(3), 6 * PAGE_SIZE, &a, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200003000 1000",
+            "unmap_external 101 200004000 4000",
+            "unmap_external 101 200008000 1000",
+            "map_external 101 5c000052 200003000 6000 0 0",
+        ]
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, page(0), page(3) - 1, 0),
+            (0, page(3), page(9) - 1, 0),
+            (0, page(9), page(12) - 1, PAGE_SIZE),
+        ]
+    );
+    // Outside the external range at the low end, at the high end, and past it.
+    for (first, pages) in [(-1i64, 2u64), (15, 2), (16, 1)] {
+        let start = base.wrapping_add_signed(first * PAGE_SIZE as i64);
+        assert_eq!(
+            map(&mut file, &mut mock, start, pages * PAGE_SIZE, &a, 1),
+            ADDRESS
+        );
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, start, pages * PAGE_SIZE, &UUID_A),
+            ADDRESS
+        );
+    }
+    assert!(mock.taken().is_empty());
+    assert_eq!(checked_maps(&file).len(), 3);
+}
+
+/// Issue #412: a map or unmap examines O(log n) stored mappings, not every slot.
+#[test]
+fn an_external_map_examines_logarithmically_many_entries() {
+    let (mut file, mut mock) = ready_in::<1024, 4>();
+    let a = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            1024 * PAGE_SIZE
+        ),
+        0
+    );
+    // 1000 single pages in a scrambled order (7 is coprime to 1000).
+    for k in 0..1000u64 {
+        let page = base + (k * 7 % 1000) * PAGE_SIZE;
+        assert_eq!(map(&mut file, &mut mock, page, PAGE_SIZE, &a, 1), 0);
+    }
+    mock.taken();
+    // Two binary searches of 1000 entries take at most 2 * 11 probes; allow a few more.
+    let bound = 2 * 11 + 4;
+    MAP_PROBES.with(|probes| probes.set(0));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base + 1010 * PAGE_SIZE,
+            PAGE_SIZE,
+            &a,
+            1
+        ),
+        0
+    );
+    let probes = MAP_PROBES.with(|probes| probes.replace(0));
+    assert!(probes <= bound, "map examined {probes} entries");
+    assert_eq!(
+        unmap_external(
+            &mut file,
+            &mut mock,
+            base + 500 * PAGE_SIZE,
+            PAGE_SIZE,
+            &UUID_A
+        ),
+        0
+    );
+    let probes = MAP_PROBES.with(|probes| probes.replace(0));
+    assert!(probes <= bound, "unmap examined {probes} entries");
+    assert_eq!(checked_maps(&file).len(), 1000);
+}
+
+/// The ranges of `file` as `(start, end)`, checked: stored by start and disjoint
+/// (`uvm_range_tree_t` order).
+fn checked_ranges<const R: usize, const C: usize>(file: &File<R, C>) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .map(|range| (range.start, range.end))
+        .collect();
+    for pair in ranges.windows(2) {
+        assert!(pair[0].1 < pair[1].0, "unsorted or overlapping: {pair:x?}");
+    }
+    ranges
+}
+
+/// Issue #412: range create, lookup and free use a binary search, not a walk over all R slots.
+#[test]
+fn a_range_request_examines_logarithmically_many_entries() {
+    let (mut file, mut mock) = ready_in::<1024, 4>();
+    let a = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    // 1000 single-page ranges in a scrambled order (7 is coprime to 1000).
+    for k in 0..1000u64 {
+        let page = base + (k * 7 % 1000) * PAGE_SIZE;
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                page,
+                PAGE_SIZE
+            ),
+            0
+        );
+    }
+    assert_eq!(checked_ranges(&file).len(), 1000);
+    // One binary search of 1001 entries takes at most 11 probes; allow a few more.
+    let bound = 11 + 4;
+    let page = base + 500 * PAGE_SIZE + 0x10_0000_0000;
+    RANGE_PROBES.with(|probes| probes.set(0));
+    let create = range(
+        &mut file,
+        &mut mock,
+        ioctl::UVM_CREATE_EXTERNAL_RANGE,
+        page,
+        PAGE_SIZE,
+    );
+    let probes = RANGE_PROBES.with(|probes| probes.replace(0));
+    assert_eq!(create, 0);
+    assert!(probes <= bound, "create examined {probes} entries");
+    assert_eq!(map(&mut file, &mut mock, page, PAGE_SIZE, &a, 1), 0);
+    let probes = RANGE_PROBES.with(|probes| probes.replace(0));
+    assert!(probes <= bound, "map examined {probes} entries");
+    let middle = base + 500 * PAGE_SIZE;
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, middle, PAGE_SIZE),
+        0
+    );
+    let probes = RANGE_PROBES.with(|probes| probes.replace(0));
+    assert!(probes <= bound, "free examined {probes} entries");
+    let ranges = checked_ranges(&file);
+    assert_eq!(ranges.len(), 1000);
+    assert!(!ranges.contains(&(middle, middle + PAGE_SIZE - 1)));
+    assert_eq!(ranges.last(), Some(&(page, page + PAGE_SIZE - 1)));
+}
+
+/// A managed split puts each piece in address order between its neighbours, and closing the
+/// VMA drops every piece of it.
+#[test]
+fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
+    let (mut file, mut mock) = ready_in::<32, 4>();
+    for base in [0x4010_0000u64, 0x3000_0000] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                PAGE_SIZE
+            ),
+            0
+        );
+    }
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4004_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    // A preferred location on the middle 64 KiB splits the managed range in three.
+    let (result, _) = call(
+        &mut file,
+        &mut mock,
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        &[
+            (0, &0x4001_0000u64.to_le_bytes()),
+            (8, &0x1_0000u64.to_le_bytes()),
+            (16, &UUID_A),
+        ],
+    );
+    assert_eq!(result, 0);
+    assert_eq!(
+        checked_ranges(&file),
+        [
+            (0x3000_0000, 0x3000_0fff),
+            (0x4000_0000, 0x4000_ffff),
+            (0x4001_0000, 0x4001_ffff),
+            (0x4002_0000, 0x4003_ffff),
+            (0x4010_0000, 0x4010_0fff),
+        ]
+    );
+    file.vma_closed(0x4000_0000);
+    assert_eq!(
+        checked_ranges(&file),
+        [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
     );
 }

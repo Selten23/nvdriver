@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_uvm_fault_poll_stop();
+    fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
@@ -113,6 +114,9 @@ pub(crate) unsafe fn retire_gp104_scratch(owner: nv_rs_core::uvm::interface_disp
 
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
+/// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
+/// (`nv_rs_rmapi_gpu_dma_bits`), not a fixed 47 bits.
+///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (e.g., from `activate_runtime`
 /// on `nvidia_rs_rt` while the opener thread holds `nv_rs_rm_api_lock`). Re-acquiring the
@@ -140,11 +144,26 @@ pub(crate) unsafe fn register_live_gv100(
         desc.bar0_vaddr = bar0_vaddr;
         desc.fault_ring_cpu = fault_ring_cpu;
         desc.fault_ring_size = fault_ring_size;
+        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
+            desc.dma_addressable_limit = limit;
+        }
         let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
         let iface = iface_mut();
         let _ = iface.add_probed_gpu(desc);
         iface.set_gpu_pma_base(&uuid, pma_base);
     }
+}
+
+/// Highest bus address a GPU with a `bits`-wide DMA mask reaches, or `None` for a
+/// width outside the DMA API's 32..=64 range (the descriptor keeps its default).
+///
+/// `bits` is the width `rmapi_node.c` recorded for the GPU: the probe's own value, or
+/// `nv_rs_uvm_dma_bits_for_boot0` (47 on GV100, 40 on the GV11B platform GPU).
+fn dma_addressable_limit_for_bits(bits: u32) -> Option<u64> {
+    if !(32..=64).contains(&bits) {
+        return None;
+    }
+    Some(u64::MAX >> (64 - bits))
 }
 
 #[unsafe(no_mangle)]

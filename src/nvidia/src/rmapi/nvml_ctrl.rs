@@ -1296,11 +1296,15 @@ pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: PMGR_PWR_LIMIT_MAX_MW,
 };
 
-/// Tegra194 Jetson AGX Xavier (`GV11B`) SoC power envelope (`10 W`..`30 W`, `15 W` default).
+/// Xavier nvpmodel default (`MODE_15W`) power budget in mW.
+const GV11B_PWR_DEFAULT_MW: u32 = 15_000;
+
+/// Tegra194 Jetson AGX Xavier (`GV11B`) SoC power envelope: bounds come from the
+/// `gv11b_dvfs` module envelope, the default is the 15 W nvpmodel mode.
 pub const GV11B_PWR_LIMITS: PwrLimits = PwrLimits {
-    min_mw: 10_000,
-    default_mw: 15_000,
-    max_mw: 30_000,
+    min_mw: crate::gpu::gv11b_dvfs::GV11B_POWER_MIN_MW,
+    default_mw: GV11B_PWR_DEFAULT_MW,
+    max_mw: crate::gpu::gv11b_dvfs::GV11B_POWER_MAX_MW,
 };
 
 /// Tesla P100 PCIe (`GP100`) board envelope (`125 W`..`250 W`, `250 W` default). Stored and
@@ -1310,10 +1314,18 @@ pub const GP100_PWR_LIMITS: PwrLimits = PwrLimits {
     default_mw: 250_000,
     max_mw: 250_000,
 };
+/// `PMC_BOOT_0` architecture / implementation of Tegra194 `GV11B`.
+const GV11B_ARCH: u32 = 0x150;
+const GV11B_IMPL: u32 = 0xb;
+
+/// True when `[arch, imp, rev]` identifies Tegra194 `GV11B`.
+const fn is_gv11b_arch(arch: [u32; 3]) -> bool {
+    arch[0] == GV11B_ARCH && arch[1] == GV11B_IMPL
+}
 
 /// Returns the power policy envelope for `[arch, imp, rev]`.
 pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
-    if arch[0] == 0x150 && arch[1] == 0xb {
+    if is_gv11b_arch(arch) {
         GV11B_PWR_LIMITS
     } else if arch[0] == 0x130 && arch[1] == 0 {
         GP100_PWR_LIMITS
@@ -2595,5 +2607,24 @@ mod tests {
             gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut [0u8; 15]),
             status::INVALID_PARAM_STRUCT
         );
+    }
+
+    #[test]
+    fn gv11b_power_limits_follow_dvfs_envelope() {
+        use crate::gpu::gv11b_dvfs::{
+            build_gv11b_hwmon_sample, max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ,
+        };
+        let l = GV11B_PWR_LIMITS;
+        assert!(l.min_mw <= l.default_mw && l.default_mw <= l.max_mw);
+        // The hwmon power cap and the RM policy envelope must agree at both ends.
+        for mw in [l.min_mw, l.default_mw, l.max_mw] {
+            let cap_uw = build_gv11b_hwmon_sample(None, None, None, mw).power_cap_uw;
+            assert_eq!(cap_uw, u64::from(mw) * 1000);
+            assert!(GV11B_GPCCLK_OPP_KHZ.contains(&max_gpcclk_for_power_mw(mw)));
+        }
+        // Only arch 0x150 / impl 0xb is GV11B; GV100 (0x140) and other impls are not.
+        assert!(is_gv11b_arch([0x150, 0xb, 0]));
+        assert!(!is_gv11b_arch([0x150, 0x0, 0]));
+        assert!(!is_gv11b_arch([0x140, 0xb, 0]));
     }
 }

@@ -521,6 +521,120 @@ fn preempt_wait_is_not_bounded_by_a_poll_count() {
     );
 }
 
+/// A zero-FB GPU (GV11B, 40-bit sysmem) whose runlist buffers are SYSMEM
+/// descriptors: stopping a runlist submits each buffer with the SYS aperture
+/// of `context::Command::new` (2 coherent, 3 non-coherent), never VID (0).
+#[test]
+fn stop_runlist_submits_a_sysmem_buffer_with_its_own_aperture() {
+    for (coherency, aperture) in [(0, 2u32), (1, 3u32)] {
+        let mut model = Model::new();
+        let address = 0xab_cdef_0000u64; // below 1 << 40, page aligned
+        let mut buffers = Buffers::at_init_in([address, address + 0x1000], 1, coherency);
+        buffers.entries = 3;
+        let mut owners = vec![Some(Owner {
+            buffers: Some(buffers),
+            scheduler_50: true,
+        })];
+        let inputs = Inputs {
+            records: &[],
+            pbdma_count: 0,
+            objmc: false,
+            gpu: GpuFlags::default(),
+            mc: NO_MC,
+            clock: clock_gating::Inputs {
+                gpu_22c8: None,
+                gpu_6d41: false,
+            },
+            overrides: &[],
+            config: config(None, None, 0, 0).0,
+            flags: 0,
+        };
+        let mut state = State {
+            mc: MC_STATE,
+            gpu_99f: false,
+            fifo_7f0: 0,
+            debug_80d: 0,
+            owners: &mut owners,
+            lpwr: lpwr::Reference::default(),
+        };
+        assert_eq!(
+            stop_runlist(&mut model, &inputs, &mut state, 1, 0),
+            Ok(NvStatus::OK)
+        );
+        let pointer = format!(
+            "w:{:x}:{:x}",
+            context::INSTANCE,
+            (address >> 12) as u32 | aperture << 28
+        );
+        let writes: Vec<&String> = model
+            .events
+            .iter()
+            .filter(|event| event.starts_with("w:2270:") || event.starts_with("w:2274:"))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                &pointer,
+                &format!("w:{:x}:0", context::COMMAND),
+                &pointer,
+                &format!("w:{:x}:3", context::COMMAND),
+            ]
+        );
+        assert!(!owners[0].unwrap().scheduler_50);
+    }
+}
+
+/// The traced GV100 record keeps its framebuffer descriptors.
+#[test]
+fn at_init_is_a_framebuffer_descriptor() {
+    let buffers = Buffers::at_init([0x1000, 0x2000]);
+    assert_eq!((buffers.address_space_70, buffers.coherency_7c), (2, 0));
+    assert_eq!(buffers, Buffers::at_init_in([0x1000, 0x2000], 2, 0));
+}
+
+#[test]
+fn submit_rejects_unsupported_descriptor_before_acquiring_lpwr() {
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    let mut buffers = Buffers::at_init_in([0x1000, 0x2000], 0, 0);
+    buffers.entries = 1;
+    let mut owners = vec![Some(Owner {
+        buffers: Some(buffers),
+        scheduler_50: true,
+    })];
+    let inputs = Inputs {
+        records: &[],
+        pbdma_count: 0,
+        objmc: false,
+        gpu: GpuFlags::default(),
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 0, 0).0,
+        flags: 0,
+    };
+    let mut state = State {
+        mc: MC_STATE,
+        gpu_99f: false,
+        fifo_7f0: 0,
+        debug_80d: 0,
+        owners: &mut owners,
+        lpwr: lpwr::Reference::default(),
+    };
+    assert_eq!(
+        stop_runlist(&mut model, &inputs, &mut state, 1, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(
+        !model.events.iter().any(|event| event.starts_with("ma:")),
+        "LPWR mutex must not be acquired on rejected descriptor: {:?}",
+        model.events
+    );
+}
+
 #[test]
 #[ignore = "requires the hash-pinned original FIFO load oracle"]
 fn compare_original_fifo_load() {

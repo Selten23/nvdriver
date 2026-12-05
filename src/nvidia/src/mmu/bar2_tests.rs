@@ -182,3 +182,18 @@ fn complete_original_bind_register_words_match_and_unsafe_truncation_is_rejected
     }
     assert_eq!(encode_bind(BindMode::Physical, None), Ok(0x40000000));
 }
+
+#[test]
+fn gv11b_sysmem_bar2_bind_enforces_coherent_40bit_dma_and_alignment() {
+    assert_eq!(encode_gv11b_sysmem_bind(0x1_2345_0000), Ok(0xe012_3450));
+    assert_eq!(
+        encode_gv11b_sysmem_bind((1u64 << 40) - 4096),
+        Ok(0xefff_ffff)
+    );
+    for invalid in [0u64, 1, 2048, 0x1_0000_0001, 1u64 << 40, u64::MAX - 4095] {
+        assert_eq!(
+            encode_gv11b_sysmem_bind(invalid),
+            Err(Error::InstanceAddress)
+        );
+    }
+}

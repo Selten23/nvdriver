@@ -153,6 +153,9 @@ pub const CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2069;
 pub const CMD_PERF_GET_PERF_DECREASE_INFO: u32 = 0x2080_206e;
 pub const CMD_MC_GET_MANUFACTURER: u32 = 0x2080_1703;
 pub const CMD_PCI_INFO: u32 = 0x2080_1801;
+/// `NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2` (28 bytes), added after 580.178.04 (580.196.07 NVML
+/// asks for it when it reports `pci.bus_id`).
+pub const CMD_PCI_INFO_V2: u32 = 0x2080_183c;
 pub const CMD_C2C_INFO: u32 = 0x2080_182b;
 pub const CMD_GSP_FEATURES: u32 = 0x2080_3601;
 pub const CMD_BYTE_TABLE: u32 = 0x2080_8159;
@@ -2467,6 +2470,9 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
+    /// PCI probe saw it. 0 until the probe supplies it.
+    pub pci_class: u32,
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
@@ -2720,10 +2726,12 @@ impl Default for GpuProps {
 impl GpuFacts {
     /// Architecture-appropriate baseline `(base_gpc_khz, boost_gpc_khz, mclk_khz)` defaults
     /// for Pre-GSP families when no live PMU/PLL reading has overridden them (#141).
-    pub const fn arch_clock_defaults(boot0: u32) -> (u32, u32, u32) {
+    /// A zero `mclk_khz` means the memory clock is unknown until a live reading arrives.
+    pub fn arch_clock_defaults(boot0: u32) -> (u32, u32, u32) {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;
         match (arch, imp) {
+            (0x150, 0xb) => Self::gv11b_clock_defaults(),
             // GP100 (Tesla P100 / CMP 100-100): 1189.5 MHz base, 1328 MHz boost, 715.5 MHz HBM2.
             (0x130, 0x0) => (1_189_500, 1_328_000, 715_500),
             // GP102..GP108 (Pascal GDDR5/GDDR5X): 1480.5 MHz base, 1582 MHz boost, 1251 MHz MCLK.
@@ -2735,7 +2743,20 @@ impl GpuFacts {
         }
     }
 
-    pub const fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
+    /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
+    /// Base and boost are the BPMP OPP ceilings of the default and maximum
+    /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
+    /// left unknown (0) rather than borrowed from another board.
+    fn gv11b_clock_defaults() -> (u32, u32, u32) {
+        use crate::gpu::gv11b_dvfs::max_gpcclk_for_power_mw;
+        use crate::rmapi::nvml_ctrl::GV11B_PWR_LIMITS;
+
+        let base_khz = max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.default_mw);
+        let boost_khz = max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.max_mw);
+        (base_khz, boost_khz, 0)
+    }
+
+    pub fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
@@ -2758,6 +2779,7 @@ impl GpuFacts {
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            pci_class: 0,
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
@@ -3095,6 +3117,19 @@ pub fn pci_info(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     put(params, 4, gpu.pci_subsystem_id);
     put(params, 8, gpu.pci_revision);
     put(params, 12, gpu.pci_device_id >> 16);
+    status::OK
+}
+
+/// 0x2080183c `NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2` (28 bytes): the four words of
+/// `pci_info`, then `pciProgrammingInterface`, `pciSubClass` and `pciBaseClass` (u32 each).
+pub fn pci_info_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() != 28 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    pci_info(gpu, params);
+    put(params, 16, gpu.pci_class & 0xff);
+    put(params, 20, (gpu.pci_class >> 8) & 0xff);
+    put(params, 24, (gpu.pci_class >> 16) & 0xff);
     status::OK
 }
 
@@ -7660,6 +7695,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PCI_INFO => pci_info(gpu, params),
+            CMD_PCI_INFO_V2 => pci_info_v2(gpu, params),
             CMD_PCI_BAR_INFO => match &gpu.bars {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
@@ -8302,9 +8338,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let idx: u8 = match vp {
                     0 => params[4],
                     0x0000_0200 => 0, // MID_POINT / NOMINAL
-                    0x0001_0000 => 1, // CUDA_MAX (boost 1530 MHz)
-                    0x0000_0800 => 2, // FULL_DEFLECTION / BASE (1290 MHz)
-                    0x0000_0400 => 3, // INFLECTION0 / BOOST (1530 MHz)
+                    0x0001_0000 => 1, // CUDA_MAX (arch boost clock)
+                    0x0000_0800 => 2, // FULL_DEFLECTION / BASE (arch base clock)
+                    0x0000_0400 => 3, // INFLECTION0 / BOOST (arch boost clock)
                     0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0010
                     | 0x0000_0020 | 0x0000_0040 | 0x0000_0080 | 0x0000_0100 | 0x0000_1000
                     | 0x0000_2000 | 0x0000_4000 | 0x0000_8000 | 0x0002_0000 | 0x0004_0000

@@ -422,6 +422,12 @@ pub fn patch_hs_signature(file: &mut [u8], img: &HsAcrImage, image: AcrImage) ->
 /// Patches the non-WPR blob location into the image's `flcn_acr_desc_v1`
 /// (`acr_sw_gv11b.c:58-105`): one region, `wpr_offset = 0`, zeroed
 /// `region_props` (the ACR reads WPR1 from hardware).
+///
+/// `wpr_region_id` (`0x210`) and `mmu_memory_range` (`0x218`) are left as
+/// shipped: nvgpu writes only `nonwpr_ucode_blob_{start,size}`,
+/// `regions.no_regions` and `wpr_offset` on `GV11B`. The dGPU-style
+/// `wpr_region_id = 1` / `no_regions = 2` of `gm200_acr_load_setup` does not
+/// apply, and the L4T images ship a zeroed descriptor, so no value is forced.
 pub fn patch_acr_desc_v1(
     file: &mut [u8],
     img: &HsAcrImage,
@@ -496,7 +502,10 @@ fn len32(bytes: &[u8]) -> Result<u32, Error> {
     u32::try_from(bytes.len()).map_err(|_| Error::InvalidBounds)
 }
 
-/// FECS keeps raw resident sizes; GPCCS rounds them to 256 B (`acr_blob_construct.c`).
+/// `ls_falcon_ucode_desc.app_resident_{code,data}_size`: FECS keeps the raw
+/// netlist sizes, GPCCS rounds them to 256 B (`nvgpu_acr_lsf_{fecs,gpccs}_ucode_details`).
+/// These feed only `flcn_bl_dmem_desc_v2`; the `lsb_header_v1` tail always
+/// carries the 256-B-aligned sizes (`lsf_gen_wpr_requirements`).
 fn resident(id: LsFalcon, size: u32) -> Result<u32, Error> {
     match id {
         LsFalcon::Fecs => Ok(size),
@@ -527,10 +536,12 @@ fn place(fw: &LsFalconFw<'_>, at: u32) -> Result<(LsbPlacement, u32), Error> {
         bl_imem_off: fw.desc.imem_offset,
         bl_data_off,
         bl_data_size,
+        // `lsf_gen_wpr_requirements` (non-PMU falcons): app_code_size =
+        // ucode_size - bl_code_size, app_data_size = data_size.
         app_code_off: bl_code_size,
-        app_code_size: resident(fw.id, len32(fw.inst)?)?,
+        app_code_size: code,
         app_data_off: ucode_size,
-        app_data_size: resident(fw.id, len32(fw.data)?)?,
+        app_data_size: data,
         flags: match fw.id {
             LsFalcon::Fecs => 0,
             LsFalcon::Gpccs => FLAG_FORCE_PRIV_LOAD,
@@ -539,8 +550,10 @@ fn place(fw: &LsFalconFw<'_>, at: u32) -> Result<(LsbPlacement, u32), Error> {
     Ok((p, add(bl_data_off, bl_data_size)?))
 }
 
-fn is_words_len(bytes: &[u8]) -> bool {
-    u32::try_from(bytes.len()).is_ok_and(is_words)
+/// Netlist FECS/GPCCS inst/data regions are variable-length (not word
+/// multiples); nvgpu copies `code.size`/`data.size` bytes verbatim.
+fn is_region_len(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && u32::try_from(bytes.len()).is_ok()
 }
 
 fn check_falcons(falcons: &[LsFalconFw<'_>]) -> Result<(), Error> {
@@ -553,8 +566,8 @@ fn check_falcons(falcons: &[LsFalconFw<'_>]) -> Result<(), Error> {
     for fw in falcons {
         if fw.sig.len() != TEGRA_LS_SIG_BYTES
             || fw.bootloader.len() != fw.desc.size as usize
-            || !is_words_len(fw.inst)
-            || !is_words_len(fw.data)
+            || !is_region_len(fw.inst)
+            || !is_region_len(fw.data)
         {
             return Err(Error::InvalidFalcons);
         }
@@ -607,17 +620,26 @@ fn write_image(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
     copy_at(out, p.ucode_off + p.app_data_off, fw.data);
 }
 
-fn write_bl_desc(out: &mut [u8], p: &LsbPlacement, wpr: &Wpr1) {
+/// `lsfm_populate_flcn_bl_dmem_desc`: `code_dma_base = wpr_base + ucode_off +
+/// app_start_offset`, `data_dma_base = code + app_resident_data_offset`,
+/// `non_sec_code_size`/`data_size` = `app_resident_{code,data}_size`.
+fn write_bl_desc(
+    out: &mut [u8],
+    fw: &LsFalconFw<'_>,
+    p: &LsbPlacement,
+    wpr: &Wpr1,
+) -> Result<(), Error> {
     let code = wpr.start + p.ucode_off as u64 + p.app_code_off as u64;
     let data = code + (p.app_data_off - p.app_code_off) as u64;
     let off = p.bl_data_off as usize;
     put_u32(out, off + 0x20, 0);
     put_u64(out, off + 0x24, code);
     put_u32(out, off + 0x2c, 0);
-    put_u32(out, off + 0x30, p.app_code_size);
+    put_u32(out, off + 0x30, resident(fw.id, len32(fw.inst)?)?);
     put_u32(out, off + 0x3c, 0);
     put_u64(out, off + 0x40, data);
-    put_u32(out, off + 0x48, p.app_data_size);
+    put_u32(out, off + 0x48, resident(fw.id, len32(fw.data)?)?);
+    Ok(())
 }
 
 /// Lays out the non-WPR LS blob into `out` and returns its size. nvgpu orders
@@ -656,7 +678,7 @@ pub fn compose_wpr_blob(
         write_wpr_header(out, slot, fw, &p);
         write_lsb(out, fw, &p);
         write_image(out, fw, &p);
-        write_bl_desc(out, &p, wpr);
+        write_bl_desc(out, fw, &p, wpr)?;
     }
     put_u32(
         out,
@@ -664,6 +686,26 @@ pub fn compose_wpr_blob(
         WPR_HEADER_V1_TERMINATOR,
     );
     Ok(blob)
+}
+
+/// Checks the sysmem non-WPR blob the HS ACR copies into WPR1 before
+/// `patch_acr_desc_v1`: non-empty, inside the 40-bit DMA window, no larger than
+/// WPR1 and disjoint from it (WPR1 is firmware-locked against CPU/DMA writes,
+/// so the blob must live in ordinary sysmem).
+pub fn validate_nonwpr_blob(blob_start: u64, blob_size: u32, wpr: &Wpr1) -> Result<(), Error> {
+    wpr.validate()?;
+    if blob_start == 0 || blob_size == 0 {
+        return Err(Error::InvalidBounds);
+    }
+    let size = blob_size as u64;
+    check_dma(blob_start, size)?;
+    if size > wpr.size() {
+        return Err(Error::InvalidWpr);
+    }
+    if blob_start < wpr.end && wpr.start < blob_start + size {
+        return Err(Error::InvalidWpr);
+    }
+    Ok(())
 }
 
 /// Sysmem aperture of the PMU instance block; `GV11B` has no VRAM.

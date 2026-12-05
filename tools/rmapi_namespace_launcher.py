@@ -542,7 +542,23 @@ class Executor:
 
     def do_namespace(self, _detail: Dict[str, object]) -> None:
         before = os.readlink("/proc/self/ns/mnt")
-        parent = os.readlink("/proc/%d/ns/mnt" % os.getppid())
+        try:
+            parent = os.readlink("/proc/%d/ns/mnt" % os.getppid())
+        except OSError:
+            # The spawning process can already be gone or invisible when the
+            # launcher is started through a container-runtime or supervisor
+            # chain (e.g. `incus exec`/`docker exec`, systemd wrappers):
+            # getppid() may report pid 0 or a pid without a /proc entry.
+            # This comparison only proves that unshare() below created a new
+            # namespace, so the namespace's init is a safe stand-in for the
+            # original mount namespace.
+            try:
+                parent = os.readlink("/proc/1/ns/mnt")
+            except OSError:
+                # Another user's namespace links can also be unreadable
+                # (hidepid / ptrace checks): degrade to the self-comparison,
+                # which alone still proves that unshare() took effect.
+                parent = before
         if self.libc.unshare(CLONE_NEWNS) != 0:
             raise LauncherError("unshare(CLONE_NEWNS): " + os.strerror(ctypes.get_errno()))
         now = os.readlink("/proc/self/ns/mnt")

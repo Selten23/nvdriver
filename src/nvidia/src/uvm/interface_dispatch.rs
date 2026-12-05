@@ -2399,6 +2399,11 @@ impl UvmInterfaceRegistry {
     /// `device_destroy`, or `session_destroy`.
     pub fn access_bits_buf_alloc(&mut self, device: u64) -> Result<u64, NvStatus> {
         let _ = self.device_gpu(device)?;
+        // R620 stores this handle in NvHandle (NvU32). Reject before consuming a
+        // handle or creating a slot once the shared counter leaves that range.
+        if self.next_handle > u32::MAX as u64 {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        }
         let handle = self.alloc_handle();
         for slot in self.access_bits_bufs.iter_mut() {
             if slot.is_none() {
@@ -3041,6 +3046,30 @@ mod tests {
         let h = reg.access_bits_buf_alloc(dev3).unwrap();
         assert_eq!(reg.access_bits_buf_dump(dev3, h), Err(NV_ERR_NOT_SUPPORTED));
         assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
+    }
+
+    #[test]
+    fn access_bits_handle_rejects_values_outside_nv_handle_width() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xa5u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+
+        // NvHandle is NvU32: a handle above that range would truncate in the bridge.
+        reg.next_handle = u32::MAX as u64 + 1;
+        assert_eq!(
+            reg.access_bits_buf_alloc(dev),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(reg.access_bits_bufs.iter().flatten().count(), 0);
+
+        // The rejected attempt must not consume a slot; a valid handle still works.
+        reg.next_handle = 0x1000;
+        let handle = reg.access_bits_buf_alloc(dev).unwrap();
+        assert!(handle <= u32::MAX as u64);
+        assert_eq!(reg.access_bits_buf_free(dev, handle), NvStatus::OK);
     }
 
     #[test]

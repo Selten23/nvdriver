@@ -448,6 +448,8 @@ pub(crate) struct Ga10xGsp {
     /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
     release: nv_rs_core::gpu::gsp_image::GspFwRelease,
     fwsec2: fw::FwsecV2,
+    /// `true` when the VBIOS FWSEC descriptor is V2 (Turing, or V2-only GA100 PROMs `#584`).
+    fwsec_is_v2: bool,
     /// A Turing boot has started FWSEC-FRTS, or the FSP was sent the boot message: from here on the falcons may hold our
     /// addresses and WPR2 may be ours.
     frts_started: bool,
@@ -933,6 +935,9 @@ impl Ga10xGsp {
                 self.tu_fwsec(which)
             };
         }
+        if which >= 2 && self.fwsec_is_v2 {
+            return self.tu_fwsec(which);
+        }
         self.hs_patch(which)?;
         self.hs_run(b, which, mbox0, mbox1)
     }
@@ -951,9 +956,15 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
         }
         let rom = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
+        // An "NVGI"-wrapped PROM (A100 PCIe) has its PCI ROM image later: copy from there, zero the tail, and never
+        // read past the PROM window.
+        let base = fw::pci_rom_offset(|o| self.rd(0x30_0000 + o as u32), VBIOS_BYTES);
+        for b in &mut rom[VBIOS_BYTES - base..] {
+            unsafe { ptr::write_volatile(b, 0) }; // volatile: no memset call in the module
+        }
         let mut i = 0usize;
-        while i < VBIOS_BYTES {
-            let v = self.rd(0x30_0000 + i as u32).to_le_bytes();
+        while i < VBIOS_BYTES - base {
+            let v = self.rd(0x30_0000 + (base + i) as u32).to_le_bytes();
             rom[i] = v[0];
             rom[i + 1] = v[1];
             rom[i + 2] = v[2];
@@ -964,7 +975,7 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
         let rom: &[u8] = rom;
-        self.vb = fw::find_fwsec_for_arch(rom, self.turing()).map_err(|e| {
+        let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
                 e as u64,
@@ -974,7 +985,9 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
-        if self.turing() {
+        self.vb = vb;
+        self.fwsec_is_v2 = is_v2;
+        if self.fwsec_is_v2 {
             self.fwsec2 = fw::parse_fwsec_v2(rom, &self.vb).map_err(|e| {
                 self.error(
                     b"VBIOS: FWSEC V2 descriptor refused (error, desc)\0",
@@ -2339,9 +2352,13 @@ impl Ga10xGsp {
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
             self.booter_build(1)?;
-            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
-            // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
-            self.hs_patch(2)?;
+            if self.fwsec_is_v2 {
+                self.fwsec2_build(fw::FWSEC_CMD_SB, 2)?;
+            } else {
+                self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
+                // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
+                self.hs_patch(2)?;
+            }
         }
         Ok(())
     }

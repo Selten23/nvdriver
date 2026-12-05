@@ -17,6 +17,7 @@ struct nv_rs_rmapi_gpu_desc {
     u16 subsystem_vendor;
     u16 subsystem;
     u8 revision;
+    u32 pci_class; /* pdev->class: base, sub, programming interface */
     u32 irq;
     u64 bar0;
     u64 bar0_size;

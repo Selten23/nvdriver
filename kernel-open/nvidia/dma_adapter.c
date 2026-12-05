@@ -15,6 +15,7 @@
 #endif
 #include "dma_adapter.h"
 #define NV_RS_DMA_SLOTS 64
+#define NV_RS_DMA_MAX_MASK_BITS 64
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
  * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
@@ -51,12 +52,70 @@ static u64 allocate_token(void)
         old = previous;
     }
 }
+/*
+ * A context is owned either through a PCI lease (ctx->pci != NULL: DMA user
+ * count plus PCI reference) or, for platform GPUs such as Tegra194 GV11B,
+ * through a plain struct device reference (ctx->pci == NULL).
+ */
+static void context_release_owner(struct device *dev, struct nv_rs_pci *pci)
+{
+    if (pci) {
+        nv_rs_pci_dma_release(pci);
+        nv_rs_pci_put(pci);
+    } else {
+        put_device(dev);
+    }
+}
+static bool context_removed(const struct nv_rs_dma_context *ctx)
+{
+    return ctx->pci && nv_rs_pci_is_removed(ctx->pci);
+}
+/* Consumes the owner reference on failure. */
+static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int bits,
+                        struct nv_rs_dma_context **result)
+{
+    struct nv_rs_dma_context *ctx;
+    u64 mask;
+    int error;
+    if (!dev || bits == 0 || bits > NV_RS_DMA_MAX_MASK_BITS || !dev->dma_mask) {
+        error = -EINVAL;
+        goto fail;
+    }
+    if (pci && nv_rs_pci_is_removed(pci)) {
+        error = -ENODEV;
+        goto fail;
+    }
+    mask = DMA_BIT_MASK(bits);
+    if (mask > *dev->dma_mask || mask > dev->coherent_dma_mask) {
+        error = -ERANGE;
+        goto fail;
+    }
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) {
+        error = -ENOMEM;
+        goto fail;
+    }
+    ctx->device = dev;
+    ctx->pci = pci;
+    mutex_init(&ctx->lock);
+    ctx->mask = mask;
+    *result = ctx;
+    return 0;
+fail:
+    context_release_owner(dev, pci);
+    return error;
+}
+static void context_destroy(struct nv_rs_dma_context *ctx)
+{
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
+    context_release_owner(ctx->device, ctx->pci);
+    kfree(ctx);
+}
 int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
                             struct nv_rs_dma_context **result)
 {
-    struct nv_rs_dma_context *ctx;
-    struct device *dev;
-    u64 mask;
     int error;
     BUILD_BUG_ON(sizeof(struct nv_rs_dma_backing) != 40);
     BUILD_BUG_ON(sizeof(struct nv_rs_dma_mapping) != 24);
@@ -65,22 +124,15 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     if (!pci || !nv_rs_pci_get(pci)) return -ENODEV;
     error = nv_rs_pci_dma_acquire(pci, bits);
     if (error) { nv_rs_pci_put(pci); return error; }
-    dev = nv_rs_pci_device(pci);
-    if (!dev || bits == 0 || bits > 64 || !dev->dma_mask)
-        { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -EINVAL; }
-    if (nv_rs_pci_is_removed(pci)) { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENODEV; }
-    mask = DMA_BIT_MASK(bits);
-    if (mask > *dev->dma_mask || mask > dev->coherent_dma_mask)
-        { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ERANGE; }
-    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-    if (!ctx)
-        { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENOMEM; }
-    ctx->device = dev;
-    ctx->pci = pci;
-    mutex_init(&ctx->lock);
-    ctx->mask = mask;
-    *result = ctx;
-    return 0;
+    return context_init(nv_rs_pci_device(pci), pci, bits, result);
+}
+int nv_rs_dma_context_create_dev(struct device *dev, unsigned int bits,
+                                 struct nv_rs_dma_context **result)
+{
+    if (!result) return -EINVAL;
+    *result = NULL;
+    if (!dev) return -ENODEV;
+    return context_init(get_device(dev), NULL, bits, result);
 }
 int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
 {
@@ -90,12 +142,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) { mutex_unlock(&ctx->lock); return -EBUSY; }
     mutex_unlock(&ctx->lock);
-#ifndef NV_RS_DMA_HOST_FIXTURE
-    mutex_destroy(&ctx->lock);
-#endif
-    nv_rs_pci_dma_release(ctx->pci);
-    nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    context_destroy(ctx);
     return 0;
 }
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
@@ -111,13 +158,8 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
         ++count;
     }
     mutex_unlock(&ctx->lock);
-#ifndef NV_RS_DMA_HOST_FIXTURE
-    mutex_destroy(&ctx->lock);
-#endif
     if (freed) *freed = count;
-    nv_rs_pci_dma_release(ctx->pci);
-    nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    context_destroy(ctx);
     return 0;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
@@ -134,7 +176,7 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
 {
     if (!ctx) return;
     dev_warn(ctx->device,
-             "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its PCI reference are kept\n",
+             "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its device reference are kept\n",
              nv_rs_dma_context_live(ctx));
 }
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
@@ -170,7 +212,7 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
         !is_power_of_2(alignment)) return -EINVAL;
     allocated = max_t(size_t, (size_t)bytes, (size_t)alignment);
     mutex_lock(&ctx->lock);
-    if (nv_rs_pci_is_removed(ctx->pci)) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    if (context_removed(ctx)) { mutex_unlock(&ctx->lock); return -ENODEV; }
     token = allocate_token();
     if (!token) { mutex_unlock(&ctx->lock); return -ENOSPC; }
     for (i = 0; i < NV_RS_DMA_SLOTS && ctx->slots[i].cpu; ++i) {}
@@ -178,7 +220,7 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
     s = &ctx->slots[i];
     s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL);
     if (!s->cpu) { mutex_unlock(&ctx->lock); return -ENOMEM; }
-    if (nv_rs_pci_is_removed(ctx->pci)) {
+    if (context_removed(ctx)) {
         dma_free_coherent(ctx->device, allocated, s->cpu, s->dma);
         memset(s, 0, sizeof(*s)); mutex_unlock(&ctx->lock); return -ENODEV;
     }
@@ -202,7 +244,7 @@ int nv_rs_dma_map(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing 
     struct nv_rs_dma_slot *s;
     if (!ctx || !result) return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (nv_rs_pci_is_removed(ctx->pci)) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    if (context_removed(ctx)) { mutex_unlock(&ctx->lock); return -ENODEV; }
     s = lookup(ctx, b);
     if (!s || s->mapped) { mutex_unlock(&ctx->lock); return s ? -EBUSY : -EINVAL; }
     /* dma_alloc_coherent already established the actual mapping. */
@@ -301,7 +343,7 @@ static int shared_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_bac
     if (!ctx || !value || (offset & 3) || check_add_overflow(offset, 4ULL, &end))
         return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (nv_rs_pci_is_removed(ctx->pci)) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    if (context_removed(ctx)) { mutex_unlock(&ctx->lock); return -ENODEV; }
     s = lookup(ctx, b);
     if (!s || !s->mapped || !mapping_matches(s, mapping) || end > s->bytes) {
         mutex_unlock(&ctx->lock); return -EINVAL;
@@ -326,7 +368,7 @@ int nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
     *cpu_out = NULL;
     *bytes_out = 0;
     mutex_lock(&ctx->lock);
-    if (nv_rs_pci_is_removed(ctx->pci)) {
+    if (context_removed(ctx)) {
         mutex_unlock(&ctx->lock);
         return -ENODEV;
     }

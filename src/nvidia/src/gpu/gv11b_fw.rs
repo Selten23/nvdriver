@@ -24,6 +24,137 @@ pub const GV11B_NETLIST_LIMITS: Limits = Limits {
     max_regions: 64,
 };
 
+/// Expected byte length of Xavier Falcon RSA signature files (`pmu_sig.bin`, `fecs_sig.bin`, `gpccs_sig.bin`).
+pub const FALCON_SIG_BYTES: usize = 108;
+
+/// Maximum bounded size for `pmu_bl.bin` container validation.
+pub const PMU_BL_MAX_BYTES: usize = 64 * 1024;
+
+/// Canonical Linux `/lib/firmware/` relative paths required for Tegra194 `GV11B` bring-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gv11bFwFile {
+    AcrUcodeProd = 0,
+    PmuBl = 1,
+    PmuSig = 2,
+    PmuUcodeDesc = 3,
+    PmuUcodeImage = 4,
+    Fecs = 5,
+    FecsSig = 6,
+    Gpccs = 7,
+    GpccsSig = 8,
+    NetlistA = 9,
+}
+
+impl Gv11bFwFile {
+    /// Ordered set of all 10 required `GV11B` firmware assets.
+    pub const ALL_REQUIRED: [Self; 10] = [
+        Self::AcrUcodeProd,
+        Self::PmuBl,
+        Self::PmuSig,
+        Self::PmuUcodeDesc,
+        Self::PmuUcodeImage,
+        Self::Fecs,
+        Self::FecsSig,
+        Self::Gpccs,
+        Self::GpccsSig,
+        Self::NetlistA,
+    ];
+
+    /// Relative firmware path passed to Linux `request_firmware()`.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::AcrUcodeProd => "gv11b/acr_ucode_prod.bin",
+            Self::PmuBl => "gv11b/pmu_bl.bin",
+            Self::PmuSig => "gv11b/pmu_sig.bin",
+            Self::PmuUcodeDesc => "gv11b/gpmu_ucode_desc.bin",
+            Self::PmuUcodeImage => "gv11b/gpmu_ucode_image.bin",
+            Self::Fecs => "gv11b/fecs.bin",
+            Self::FecsSig => "gv11b/fecs_sig.bin",
+            Self::Gpccs => "gv11b/gpccs.bin",
+            Self::GpccsSig => "gv11b/gpccs_sig.bin",
+            Self::NetlistA => "gv11b/NETA_img.bin",
+        }
+    }
+}
+
+/// Errors returned by [`validate_fw_bundle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleError {
+    Acr(Error),
+    PmuBl(Error),
+    SigInvalidLen(Gv11bFwFile),
+    PmuDesc(Error),
+    PmuImageSize,
+    Fecs(Error),
+    Gpccs(Error),
+    Netlist(gr_netlist::Error),
+}
+
+/// Validated metadata extracted from a complete 10-blob `GV11B` firmware set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv11bFwBundleSummary {
+    pub acr_data_size: u32,
+    pub pmu_bl_data_size: u32,
+    pub pmu_app_version: u32,
+    pub pmu_image_size: u32,
+    pub fecs_entry_point: u32,
+    pub gpccs_entry_point: u32,
+    pub netlist_regions: u32,
+}
+
+/// Validates a complete 10-blob `GV11B` firmware bundle without allocating or copying payloads.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_fw_bundle(
+    acr_ucode_prod: &[u8],
+    pmu_bl: &[u8],
+    pmu_sig: &[u8],
+    pmu_desc: &[u8],
+    pmu_image: &[u8],
+    fecs: &[u8],
+    fecs_sig: &[u8],
+    gpccs: &[u8],
+    gpccs_sig: &[u8],
+    netlist_a: &[u8],
+) -> Result<Gv11bFwBundleSummary, BundleError> {
+    let acr = parse_acr_header(acr_ucode_prod).map_err(BundleError::Acr)?;
+    if pmu_bl.len() > PMU_BL_MAX_BYTES {
+        return Err(BundleError::PmuBl(Error::InvalidSize));
+    }
+    let bl = parse_acr_header(pmu_bl).map_err(BundleError::PmuBl)?;
+    if (bl.data_size & 3) != 0 {
+        return Err(BundleError::PmuBl(Error::InvalidSize));
+    }
+    if pmu_sig.len() != FALCON_SIG_BYTES {
+        return Err(BundleError::SigInvalidLen(Gv11bFwFile::PmuSig));
+    }
+    if fecs_sig.len() != FALCON_SIG_BYTES {
+        return Err(BundleError::SigInvalidLen(Gv11bFwFile::FecsSig));
+    }
+    if gpccs_sig.len() != FALCON_SIG_BYTES {
+        return Err(BundleError::SigInvalidLen(Gv11bFwFile::GpccsSig));
+    }
+    let pmu = parse_pmu_desc(pmu_desc).map_err(BundleError::PmuDesc)?;
+    let Some(min_img) = pmu.required_image_bytes() else {
+        return Err(BundleError::PmuDesc(Error::InvalidBounds));
+    };
+    if pmu_image.len() < min_img || (pmu_image.len() & 3) != 0 {
+        return Err(BundleError::PmuImageSize);
+    }
+    let fecs_hdr = parse_falcon_desc(fecs).map_err(BundleError::Fecs)?;
+    let gpccs_hdr = parse_falcon_desc(gpccs).map_err(BundleError::Gpccs)?;
+    let net = parse_netlist(netlist_a).map_err(BundleError::Netlist)?;
+
+    Ok(Gv11bFwBundleSummary {
+        acr_data_size: acr.data_size,
+        pmu_bl_data_size: bl.data_size,
+        pmu_app_version: pmu.app_version,
+        pmu_image_size: pmu.image_size,
+        fecs_entry_point: fecs_hdr.entry_point,
+        gpccs_entry_point: gpccs_hdr.entry_point,
+        netlist_regions: net.region_count(),
+    })
+}
+
 /// Hardware/platform bring-up capabilities for Tegra194 internal `GV11B`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv11bBringupPolicy {
@@ -123,6 +254,17 @@ pub struct PmuUcodeDesc {
     pub nb_imem_overlays: u32,
     pub nb_dmem_overlays: u32,
     pub compressed: u32,
+}
+
+impl PmuUcodeDesc {
+    /// Minimum required byte length of `gpmu_ucode_image.bin` covering `image_size`,
+    /// the bootloader segment, and the app segment.
+    pub fn required_image_bytes(&self) -> Option<usize> {
+        let bl_end =
+            (self.bootloader_start_offset as usize).checked_add(self.bootloader_size as usize)?;
+        let app_end = (self.app_start_offset as usize).checked_add(self.app_size as usize)?;
+        Some((self.image_size as usize).max(bl_end).max(app_end))
+    }
 }
 
 pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -488,5 +630,132 @@ mod tests {
         let mut bad = [0u8; 8];
         put_u32(&mut bad, 4, 65);
         assert_eq!(parse_netlist(&bad).err(), Some(gr_netlist::Error::Budget));
+    }
+
+    #[test]
+    fn fw_bundle_validates_all_ten_assets_and_rejects_bad_inputs() {
+        assert_eq!(Gv11bFwFile::ALL_REQUIRED.len(), 10);
+        assert_eq!(Gv11bFwFile::AcrUcodeProd.path(), "gv11b/acr_ucode_prod.bin");
+        assert_eq!(Gv11bFwFile::NetlistA.path(), "gv11b/NETA_img.bin");
+
+        let mut acr = [0u8; 24832];
+        for (i, w) in [0x10de, 1, 0x6100, 0x100, 0x200, 0x5f00]
+            .into_iter()
+            .enumerate()
+        {
+            put_u32(&mut acr, i * 4, w);
+        }
+        let mut bl = [0u8; 1280];
+        for (i, w) in [0x10de, 1, 0x500, 0x100, 0x200, 0x300]
+            .into_iter()
+            .enumerate()
+        {
+            put_u32(&mut bl, i * 4, w);
+        }
+        let sig = [0xa5u8; FALCON_SIG_BYTES];
+        let mut pmu_desc = [0u8; PMU_UCODE_DESC_BYTES];
+        put_u32(&mut pmu_desc, 0x00, 0x290);
+        put_u32(&mut pmu_desc, 0x04, 0x400);
+        put_u32(&mut pmu_desc, 0x08, 2);
+        put_u32(&mut pmu_desc, 0x0c, 0x17d_8e8f);
+        put_u32(&mut pmu_desc, 0x50, 0);
+        put_u32(&mut pmu_desc, 0x54, 0x100);
+        put_u32(&mut pmu_desc, 0x58, 0x5e00);
+        put_u32(&mut pmu_desc, 0x5c, 0x5e00);
+        put_u32(&mut pmu_desc, 0x60, 0x200);
+        put_u32(&mut pmu_desc, 0x64, 0x400);
+        let pmu_img = [0u8; 0x600];
+
+        let mut fecs = [0u8; FALCON_CTXSW_DESC_FILE_BYTES];
+        put_u32(&mut fecs, 0x04, 0x100);
+        put_u32(&mut fecs, 0x08, 0x7e00);
+        put_u32(&mut fecs, 0x0c, 0x7e00);
+
+        let mut gpccs = [0u8; FALCON_CTXSW_DESC_FILE_BYTES];
+        put_u32(&mut gpccs, 0x04, 0x100);
+        put_u32(&mut gpccs, 0x08, 0x3400);
+        put_u32(&mut gpccs, 0x0c, 0x3400);
+
+        let mut net = [0u8; 24];
+        put_u32(&mut net, 4, 1);
+        put_u32(&mut net, 8, 1);
+        put_u32(&mut net, 12, 4);
+        put_u32(&mut net, 16, 20);
+
+        let summary = validate_fw_bundle(
+            &acr, &bl, &sig, &pmu_desc, &pmu_img, &fecs, &sig, &gpccs, &sig, &net,
+        )
+        .unwrap();
+        assert_eq!(summary.acr_data_size, 0x5f00);
+        assert_eq!(summary.pmu_bl_data_size, 0x300);
+        assert_eq!(summary.pmu_app_version, 0x17d_8e8f);
+        assert_eq!(summary.pmu_image_size, 0x400);
+        assert_eq!(summary.fecs_entry_point, 0x7e00);
+        assert_eq!(summary.gpccs_entry_point, 0x3400);
+        assert_eq!(summary.netlist_regions, 1);
+
+        assert_eq!(
+            validate_fw_bundle(
+                &acr,
+                &bl,
+                &sig[..100],
+                &pmu_desc,
+                &pmu_img,
+                &fecs,
+                &sig,
+                &gpccs,
+                &sig,
+                &net,
+            ),
+            Err(BundleError::SigInvalidLen(Gv11bFwFile::PmuSig))
+        );
+        assert_eq!(
+            validate_fw_bundle(
+                &acr,
+                &bl,
+                &sig,
+                &pmu_desc,
+                &pmu_img[..0x3fc],
+                &fecs,
+                &sig,
+                &gpccs,
+                &sig,
+                &net,
+            ),
+            Err(BundleError::PmuImageSize)
+        );
+        assert_eq!(
+            validate_fw_bundle(
+                &acr,
+                &bl,
+                &sig,
+                &pmu_desc,
+                &pmu_img[..0x5fc],
+                &fecs,
+                &sig,
+                &gpccs,
+                &sig,
+                &net,
+            ),
+            Err(BundleError::PmuImageSize)
+        );
+    }
+
+    #[test]
+    fn pmu_desc_rejects_segment_offset_overflow() {
+        let mut pmu_desc = [0u8; PMU_UCODE_DESC_BYTES];
+        put_u32(&mut pmu_desc, 0x00, 0x290);
+        put_u32(&mut pmu_desc, 0x04, 0x400);
+        put_u32(&mut pmu_desc, 0x50, u32::MAX - 0x10);
+        put_u32(&mut pmu_desc, 0x54, 0x100);
+        put_u32(&mut pmu_desc, 0x58, 0x5e00);
+        put_u32(&mut pmu_desc, 0x5c, 0x5e00);
+        put_u32(&mut pmu_desc, 0x60, 0);
+        put_u32(&mut pmu_desc, 0x64, 0x200);
+        assert_eq!(parse_pmu_desc(&pmu_desc), Err(Error::InvalidBounds));
+
+        put_u32(&mut pmu_desc, 0x50, 0);
+        put_u32(&mut pmu_desc, 0x60, u32::MAX - 0x10);
+        assert_eq!(parse_pmu_desc(&pmu_desc), Err(Error::InvalidBounds));
     }
 }

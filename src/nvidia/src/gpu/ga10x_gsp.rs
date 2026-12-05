@@ -225,6 +225,19 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
+/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
+/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
+/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
+pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
+    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
+        return 0;
+    }
+    (0x200..=len - 4)
+        .step_by(0x200)
+        .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
+        .unwrap_or(0)
+}
+
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
@@ -236,6 +249,28 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
 /// (`want_v2 = false`, Ampere/Ada+) so a GA10x VBIOS carrying both descriptors never selects V2.
 pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
     find_fwsec_inner(rom, Some(want_v2))
+}
+
+/// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
+/// - Turing (`Tu10x` / `Tu11x`): V2 only.
+/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
+///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
+pub fn find_fwsec_for_family(
+    rom: &[u8],
+    family: GspFirmwareChipFamily,
+) -> Result<(VbiosFwsec, bool)> {
+    if is_turing(family) {
+        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
+    }
+    if family == GspFirmwareChipFamily::Ga100 {
+        return match find_fwsec_for_arch(rom, false) {
+            Ok(v) => Ok((v, false)),
+            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
+            Err(e) => Err(e),
+        };
+    }
+    find_fwsec_for_arch(rom, false).map(|v| (v, false))
 }
 
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
@@ -1821,6 +1856,46 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
+    fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
+        // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
+        let mut prom = vec![0u8; 0x1_0000];
+        prom[..4].copy_from_slice(b"NVGI");
+        prom[0x5dc..0x5de].copy_from_slice(&[0x55, 0xaa]); // unaligned 0x55aa bytes inside the header area
+        prom[0x5e00..0x5e02].copy_from_slice(&[0x55, 0xaa]);
+        let rd32 = |p: &[u8], o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+        assert_eq!(pci_rom_offset(|o| rd32(&prom, o), prom.len()), 0x5e00);
+        // A plain ROM (and an NVGI header with no PCI image) keeps offset 0.
+        let mut plain = vec![0u8; 0x1000];
+        plain[..2].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&plain, o), plain.len()), 0);
+        let mut bare = vec![0u8; 0x1000];
+        bare[..4].copy_from_slice(b"NVGI");
+        assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    }
+
+    #[test]
+    fn short_prom_reads_only_whole_words_below_len() {
+        // `rd32` may read only a whole word below `len`; a reader that indexes the slice panics otherwise.
+        let rd32 = |p: &[u8], o: usize| {
+            u32::from_le_bytes(p[o..o + 4].try_into().expect("read past the PROM"))
+        };
+        for len in 0..4 {
+            let p = vec![0u8; len];
+            assert_eq!(pci_rom_offset(|o| rd32(&p, o), len), 0);
+        }
+        // An NVGI PROM of 0x201 bytes: the word at 0x200 does not fit, so it is not read.
+        let mut p = vec![0u8; 0x201];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200] = 0x55;
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0);
+        // The last whole word fits: an image at 0x200 in a 0x204-byte PROM is found.
+        let mut p = vec![0u8; 0x204];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200..0x202].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0x200);
+    }
+
+    #[test]
     fn booters_parse_as_on_the_rtx_3090() {
         let b = parse_booter(include_bytes!("ucode/booter_load_ga102.bin")).unwrap();
         assert_eq!(b.data_off, 0x378);
@@ -1972,6 +2047,27 @@ mod tests {
         wr32(&mut rom, 0x306, end as u32).unwrap();
         wr32(&mut rom, end, 60 << 16 | 2 << 8 | 1).unwrap();
         assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
+    }
+
+    #[test]
+    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+        let mut rom = rom_with_fwsec();
+        rom[0x304] = 0x05;
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        // V2-only PROM (A100 PCIe 40 GB, #584): Turing and GA100 accept V2; GA10x refuses it.
+        let (v_tu, is_v2_tu) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Tu10x).unwrap();
+        assert!(is_v2_tu);
+        assert_eq!(v_tu.desc, 0x400);
+        let (v_ga100, is_v2_ga100) =
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga100).unwrap();
+        assert!(is_v2_ga100);
+        assert_eq!(v_ga100.desc, 0x400);
+        assert_eq!(
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x),
+            Err(Error::NotFound)
+        );
     }
 
     #[test]

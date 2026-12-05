@@ -38,6 +38,25 @@ pub fn encode_bind(mode: BindMode, instance: Option<InstanceLocation>) -> Result
     };
     Ok(0xc0000000 | (target << 28) | ((instance.address >> 12) as u32))
 }
+
+/// Encodes `NV_PBUS_BAR2_BLOCK` (`0x1714`) for Tegra194 unified-sysmem `GV11B`.
+///
+/// `GV11B` has no dedicated VRAM (`GV11B_POLICY.has_vram == false`), so the BAR2
+/// instance block lives in coherent system memory (`Aperture::SystemCoherent`)
+/// within the 40-bit Tegra194 DMA address space. Rejects zero, misaligned, and
+/// `>= 1 << 40` DMA addresses.
+pub fn encode_gv11b_sysmem_bind(inst_dma: u64) -> Result<u32, Error> {
+    if inst_dma == 0 {
+        return Err(Error::InstanceAddress);
+    }
+    encode_bind(
+        BindMode::Virtual,
+        Some(InstanceLocation {
+            address: inst_dma,
+            aperture: super::ramin::Aperture::SystemCoherent,
+        }),
+    )
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Level {
     pub low: u8,

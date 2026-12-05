@@ -12,8 +12,9 @@ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    finish_external_host_map, map_external_host_pages, Backend, ChannelInfo, ChannelResource,
-    ChannelStop, Environment, GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma,
+    Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, finish_external_host_map,
+    map_external_host_pages,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
@@ -43,8 +44,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
 }
 
-const MAX_RANGES: usize = 4096;
-const MAX_CHANNELS: usize = 1024;
+const MAX_RANGES: usize = FILE_RANGES;
+const MAX_CHANNELS: usize = FILE_CHANNELS;
 const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
 const PAGE_2M: u64 = mmu_v2::PAGE_2M;
