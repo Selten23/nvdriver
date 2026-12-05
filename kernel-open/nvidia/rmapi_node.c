@@ -563,7 +563,7 @@ struct nv_rs_rmapi_gpu_node {
 #endif
 };
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
-#define NV_RS_RMAPI_ATTACH_REGISTERS 32
+#define NV_RS_RMAPI_ATTACH_REGISTERS 48
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);

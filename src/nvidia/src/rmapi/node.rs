@@ -42,8 +42,9 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
-/// (`0x20400`).
-pub const ATTACH_REGISTERS: [u32; 30] = [
+/// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
+/// (`FbGeometry::REGISTERS`).
+pub const ATTACH_REGISTERS: [u32; 41] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -74,6 +75,17 @@ pub const ATTACH_REGISTERS: [u32; 30] = [
     0xa3_0000,
     0xa3_8000,
     0x2_0400,
+    super::gpu::FbGeometry::REGISTERS[0],
+    super::gpu::FbGeometry::REGISTERS[1],
+    super::gpu::FbGeometry::REGISTERS[2],
+    super::gpu::FbGeometry::REGISTERS[3],
+    super::gpu::FbGeometry::REGISTERS[4],
+    super::gpu::FbGeometry::REGISTERS[5],
+    super::gpu::FbGeometry::REGISTERS[6],
+    super::gpu::FbGeometry::REGISTERS[7],
+    super::gpu::FbGeometry::REGISTERS[8],
+    super::gpu::FbGeometry::REGISTERS[9],
+    super::gpu::FbGeometry::REGISTERS[10],
 ];
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -4181,6 +4193,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if (1..=125).contains(&c) {
                 facts.temp_celsius = c;
             }
+        }
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
+        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
+        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
+        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
+            facts.fb_geo = Some(geo);
+            facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
         }
         facts.gpu_initialized = true;
         Ok(())

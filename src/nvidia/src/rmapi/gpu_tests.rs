@@ -9861,3 +9861,260 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
     assert_eq!(read(0x0000_0800), (base, 0)); // FULL_DEFLECTION
     assert_eq!(read(0x0000_0400), (boost, 0)); // INFLECTION0
 }
+
+#[test]
+fn fb_geometry_decodes_gv100_v100_and_cmp100_210() {
+    // Full Tesla V100 (GV100, 8 FBPs, 16 HBM2 FBPAs, 16 LTCs, 4 slices/LTC, 96 KiB/slice).
+    let v100_words: [u32; 11] = [
+        8,              // 0x22438 NUM_FBPS
+        16,             // 0x2243c NUM_FBPAS
+        0,              // 0x21d38 OPT_FBP
+        0,              // 0x21c14 OPT_FBIO
+        0,              // 0x21c00 OPT_HALF_FBPA
+        16,             // 0x12006c ENUMERATE_RESULTS_L2
+        4 << 28,        // 0x17e480 CBC_PARAM
+        (4 << 16) | 96, // 0x14058c LTC0 TSTG_INFO_1
+        (4 << 16) | 96, // 0x17e58c LTCS TSTG_INFO_1
+        7,              // 0x9a0590 FBIO_BROADCAST (DDR_MODE = 7 HBM2)
+        0xbadf_0000,    // 0x10f590 (Maxwell only)
+    ];
+    let v100 = FbGeometry::from_registers(0x1400_00a1, &v100_words).unwrap();
+    assert_eq!(v100, FbGeometry::gv100_default());
+
+    // CMP 100-210 (GV100, 2 FBPs / 4 FBPAs floorswept; LTC0 unicast PRI error -> broadcast fallback).
+    let cmp_words: [u32; 11] = [
+        8,
+        16,
+        0x3, // 2 FBPs floorswept -> mask 0xfc, count 6
+        0xf, // 4 FBPAs floorswept -> 12 active FBPAs -> 3072-bit HBM2
+        0,
+        12, // 12 active LTCs
+        4 << 28,
+        0xbadf_3000,    // LTC0 floorswept
+        (4 << 16) | 96, // broadcast fallback
+        7,
+        0xbadf_0000,
+    ];
+    let cmp = FbGeometry::from_registers(0x1400_00a1, &cmp_words).unwrap();
+    assert_eq!(cmp.bus_width, 3072);
+    assert_eq!(cmp.ram_type, 0x0f);
+    assert_eq!(cmp.fbp_count, 6);
+    assert_eq!(cmp.fbp_mask, 0xfc);
+    assert_eq!(cmp.ltc_count, 12);
+    assert_eq!(cmp.lts_count, 48);
+    assert_eq!(cmp.l2_cache_bytes, 48 * 96 * 1024);
+}
+
+#[test]
+fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
+    // Tesla P40 (GP102, 0x132, 6 FBPs, 6 GDDR5 FBPAs = 12 subpartitions = 384-bit, 12 LTCs, 3 MiB L2).
+    let p40_words: [u32; 11] = [
+        6,
+        6,
+        0,
+        0,
+        0,
+        12,
+        4 << 28,
+        (4 << 16) | 64,
+        (4 << 16) | 64,
+        4, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
+        0xbadf_0000,
+    ];
+    let p40 = FbGeometry::from_registers(0x1320_00a1, &p40_words).unwrap();
+    assert_eq!(p40.bus_width, 384);
+    assert_eq!(p40.ram_type, 0x08);
+    assert_eq!(p40.fbp_count, 6);
+    assert_eq!(p40.fbp_mask, 0x3f);
+    assert_eq!(p40.ltc_count, 12);
+    assert_eq!(p40.lts_count, 48);
+    assert_eq!(p40.l2_cache_bytes, 3_145_728);
+
+    // GTX 1080 Ti (GP102, 0x132, 1 half-FBPA fused -> 11 subpartitions = 352-bit GDDR5X, 11 LTCs, 2.75 MiB L2).
+    let ti_words: [u32; 11] = [
+        6,
+        6,
+        0,
+        0,
+        1 << 5, // FBPA 5 in half-FBPA mode
+        11,
+        4 << 28,
+        (4 << 16) | 64,
+        (4 << 16) | 64,
+        8, // DDR_MODE = 8 (GDDR5X -> NV2080 RAM_TYPE 0x10)
+        0xbadf_0000,
+    ];
+    let ti = FbGeometry::from_registers(0x1320_00a1, &ti_words).unwrap();
+    assert_eq!(ti.bus_width, 352);
+    assert_eq!(ti.ram_type, 0x10);
+    assert_eq!(ti.fbp_count, 6);
+    assert_eq!(ti.fbp_mask, 0x3f);
+    assert_eq!(ti.ltc_count, 11);
+    assert_eq!(ti.lts_count, 44);
+    assert_eq!(ti.l2_cache_bytes, 2_883_584);
+}
+
+#[test]
+fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
+    // Tesla M10 (GM107, 0x117, 2 FBPs, 2 GDDR5 FBPAs = 128-bit, 2 LTCs * 4 slices * 256 KiB = 2 MiB L2).
+    let m10_words: [u32; 11] = [
+        2,
+        2,
+        0,
+        0,
+        0,
+        2,
+        4 << 28,
+        0xbadf_0000,
+        0xbadf_0000,
+        0xbadf_0000, // 0x9a0590 (Pascal/Volta only)
+        4,           // 0x10f590 DDR_MODE = 4 (GDDR5)
+    ];
+    let m10 = FbGeometry::from_registers(0x1170_00a2, &m10_words).unwrap();
+    assert_eq!(m10.bus_width, 128);
+    assert_eq!(m10.ram_type, 0x08);
+    assert_eq!(m10.fbp_count, 2);
+    assert_eq!(m10.fbp_mask, 0x03);
+    assert_eq!(m10.ltc_count, 2);
+    assert_eq!(m10.lts_count, 8);
+    assert_eq!(m10.l2_cache_bytes, 2_097_152);
+
+    // GTX 980 (GM204, 0x124, 4 FBPs, 4 GDDR5 FBPAs = 256-bit, 4 LTCs * 4 slices * 128 KiB = 2 MiB L2).
+    let gm204_words: [u32; 11] = [
+        4,
+        4,
+        0,
+        0,
+        0,
+        4,
+        4 << 28,
+        0xbadf_0000,
+        0xbadf_0000,
+        0xbadf_0000,
+        4,
+    ];
+    let gm204 = FbGeometry::from_registers(0x1240_00a1, &gm204_words).unwrap();
+    assert_eq!(gm204.bus_width, 256);
+    assert_eq!(gm204.ram_type, 0x08);
+    assert_eq!(gm204.fbp_count, 4);
+    assert_eq!(gm204.fbp_mask, 0x0f);
+    assert_eq!(gm204.ltc_count, 4);
+    assert_eq!(gm204.lts_count, 16);
+    assert_eq!(gm204.l2_cache_bytes, 2_097_152);
+}
+
+#[test]
+fn fb_geometry_rejects_unposted_bad_pri_reads() {
+    let bad = [0xbadf_3000; 11];
+    assert!(FbGeometry::from_registers(0x1320_00a1, &bad).is_none());
+    let zero = [0u32; 11];
+    assert!(FbGeometry::from_registers(0x1320_00a1, &zero).is_none());
+    // GSP-RM arch (e.g. GA102 0x172) is excluded.
+    let valid_p40: [u32; 11] = [6, 6, 0, 0, 0, 12, 4 << 28, (4 << 16) | 64, 0, 4, 0];
+    assert!(FbGeometry::from_registers(0x1720_00a1, &valid_p40).is_none());
+    // PRI error on NV_FUSE_STATUS_OPT_HALF_FBPA (0x21c00) must return None rather than overstating bus width.
+    let mut bad_half_fbpa = valid_p40;
+    bad_half_fbpa[4] = 0xbadf_3000;
+    assert!(FbGeometry::from_registers(0x1320_00a1, &bad_half_fbpa).is_none());
+}
+
+#[test]
+fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1b06;
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    facts.vram_total_bytes = 11u64 << 30;
+    facts.live_mclk_khz = 405_000; // idle P8 MCLK on GP102 GDDR5X (#631)
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    // Feed GTX 1080 Ti (GP102, 1 half-FBPA) geometry through ATTACH_REGISTERS[30..41].
+    let mut attach = [0xbadf_3000u32; super::node::ATTACH_REGISTERS.len()];
+    let ti_fb: [u32; 11] = [6, 6, 0, 0, 1 << 5, 11, 4 << 28, (4 << 16) | 64, 0, 8, 0];
+    attach[30..41].copy_from_slice(&ti_fb);
+    node.gpu_attach_registers(0, &attach).unwrap();
+    assert_eq!(
+        node.gpus
+            .facts_mut(gpu_id)
+            .unwrap()
+            .props
+            .l2_cache
+            .total_l2_bytes,
+        2_883_584
+    );
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Query NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x2080_1303) for all 7 geometry indices.
+    let mut fb = std::vec![0u8; 4 + 8 * 128];
+    fb[0..4].copy_from_slice(&7u32.to_le_bytes());
+    let indices: [u32; 7] = [0xb, 0xd, 0x19, 0x1a, 0x1b, 0x22, 0x23];
+    for (i, &idx) in indices.iter().enumerate() {
+        fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(run_ctrl(&mut node, CMD_FB_INFO_V2, &mut fb), status::OK.0);
+    let got: [u32; 7] =
+        core::array::from_fn(|i| u32::from_le_bytes(fb[8 + 8 * i..12 + 8 * i].try_into().unwrap()));
+    assert_eq!(got, [352, 0x10, 6, 0x3f, 2_883_584, 11, 44]);
+
+    // Virtual P-state CUDA_MAX must not drop below arch baseline (1251 MHz) when live_mclk_khz is P8 (405 MHz).
+    let mut vp = std::vec![0u8; 532];
+    vp[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    vp[16..20].copy_from_slice(&1u32.to_le_bytes());
+    vp[20..24].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+    let mut vp_out = vp.clone();
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp_out),
+        status::OK.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(vp_out[28..32].try_into().unwrap()),
+        1_251_000
+    );
+
+    // When live_mclk_khz is boosted above arch default (e.g. P0 5505 MHz), CUDA_MAX reflects it.
+    node.gpus.facts_mut(gpu_id).unwrap().live_mclk_khz = 5_505_000;
+    let mut vp_out2 = vp;
+    assert_eq!(
+        run_ctrl(&mut node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp_out2),
+        status::OK.0
+    );
+    assert_eq!(
+        u32::from_le_bytes(vp_out2[28..32].try_into().unwrap()),
+        5_505_000
+    );
+}

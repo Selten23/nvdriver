@@ -1948,6 +1948,7 @@ pub(crate) unsafe fn activate_runtime(
             let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or(f.uuid);
             f.uuid = uuid;
+            refresh_live_fb_geometry(f, &rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
@@ -2417,6 +2418,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
             }
+            refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
@@ -3436,6 +3438,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             }
             Err(error) => error,
         }
+    }
+}
+
+/// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
+    let mut words = [0u32; nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.len()];
+    for (dst, &reg) in words
+        .iter_mut()
+        .zip(nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.iter())
+    {
+        *dst = rd(u64::from(reg));
+    }
+    if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
+        facts.fb_geo = Some(geo);
+        facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
     }
 }
 
@@ -4968,10 +4987,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         if !valid(node) || values.is_null() || count as usize != ATTACH_REGISTERS.len() {
             return EINVAL;
         }
-        let mut words = [0u32; ATTACH_REGISTERS.len()];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = values.add(index).read();
+        let mut words = core::mem::MaybeUninit::<[u32; ATTACH_REGISTERS.len()]>::uninit();
+        let dst = words.as_mut_ptr().cast::<u32>();
+        for index in 0..ATTACH_REGISTERS.len() {
+            dst.add(index).write_volatile(values.add(index).read());
         }
+        let mut words = words.assume_init();
         #[cfg(not(test))]
         {
             unsafe extern "C" {
