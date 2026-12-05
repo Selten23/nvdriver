@@ -17,6 +17,47 @@ const GR_ACTIVITY: u32 = 0x400700;
 const HUB_MMU_CONTROL: u32 = 0x100c80;
 const GPC_MMU_CONTROL: u32 = 0x418880;
 
+/// Idle-wait sites. Every stall note carries the site, so one flat `code value`
+/// serial line names the boundary of `GoldenInit::program`/`program_bundles`
+/// that stopped draining.
+const WAIT_SITE_NONCTX: u32 = 0; // NonContextInit::program idle loop
+const WAIT_SITE_CONTEXT: u32 = 1; // GoldenInit::program, after the sw_ctx writes
+const WAIT_SITE_BUFFERS: u32 = 2; // GoldenInit::program, after the golden buffers
+const WAIT_SITE_METHODS: u32 = 3; // GoldenInit::program, after sw_method_init
+const WAIT_SITE_BUNDLE_HEAD: u32 = 4; // program_bundles, at the 0xe100 header record
+const WAIT_SITE_BUNDLE_RECORD: u32 = 5; // program_bundles, after every record
+
+/// The notes of one graphics wait that could not drain: `0x4c47_0610 + i` is
+/// the i-th word of [`GR_STALL_DUMP`], then the wait itself and a mask of the
+/// slots whose MMIO read did not return a usable word. The first two words are
+/// the ones the legacy pre-GO_IDLE record in
+/// `docs/pascal-validation-2026-12-03/p104-pre-go-idle.md` sampled, so a
+/// signed-runtime stall can be compared with it number by number.
+const NOTE_GR_WAIT_SITE: u32 = 0x4c47_0600;
+const NOTE_GR_WAIT_REGISTER: u32 = 0x4c47_0601;
+const NOTE_GR_WAIT_BUSY: u32 = 0x4c47_0602;
+const NOTE_GR_WAIT_LAST: u32 = 0x4c47_0603;
+const NOTE_GR_WAIT_ELAPSED_MS: u32 = 0x4c47_0604;
+const NOTE_GR_WAIT_REJECTED: u32 = 0x4c47_0605;
+const NOTE_GR_WAIT_ACTIVITY: u32 = 0x4c47_0606;
+const NOTE_GR_WAIT_STATE_UNUSABLE: u32 = 0x4c47_0607;
+const NOTE_GR_BUNDLE_COUNT: u32 = 0x4c47_0618;
+const NOTE_GR_BUNDLE_HEAD_INDEX: u32 = 0x4c47_0619;
+const NOTE_GR_BUNDLE_HEAD_ADDRESS: u32 = 0x4c47_061a;
+const NOTE_GR_BUNDLE_HEAD_STATUS: u32 = 0x4c47_061b;
+const NOTE_GR_BUNDLE_HEAD_ACTIVITY: u32 = 0x4c47_061c;
+const NOTE_GR_STALL_DUMP: u32 = 0x4c47_0610;
+const GR_STALL_DUMP: [u32; 8] = [
+    0x40060c, // GR_STATUS
+    0x400700, // GR_ACTIVITY
+    0x400120, // the FIFO engine-status word the pre-GO_IDLE record sampled
+    0x400100, // PGRAPH_INTR
+    0x409100, // FECS_CPUCTL
+    0x41a100, // GPCCS_CPUCTL
+    0x409104, // FECS_BOOTVEC
+    0x409b00, // FECS+0xb00, the golden-context word cleared after GOLDEN_SAVE
+];
+
 unsafe extern "C" {
     fn nv_rs_os_schedule_tick();
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
@@ -99,11 +140,22 @@ impl NonContextInit {
         let mut clock = LinuxClock;
         let start = clock.monotonic_ns();
         loop {
-            let _ = guard.read(GR_ACTIVITY)?;
-            if super::gp107_firmware::read_pri_status(guard, GR_STATUS)? & 1 == 0 {
+            let activity = guard.read(GR_ACTIVITY)?;
+            let status = super::gp107_firmware::read_pri_status(guard, GR_STATUS)?;
+            if status & 1 == 0 {
                 break;
             }
-            if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+            let elapsed = clock.monotonic_ns().wrapping_sub(start);
+            if elapsed >= 2_000_000_000 {
+                unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_GR_WAIT_ACTIVITY, activity) };
+                note_graphics_stall(
+                    guard,
+                    WAIT_SITE_NONCTX,
+                    GR_STATUS,
+                    1,
+                    status,
+                    (elapsed / 1_000_000) as u32,
+                );
                 return Err(-110);
             }
             unsafe { nv_rs_os_schedule_tick() };
@@ -197,13 +249,13 @@ impl GoldenInit {
         for record in records {
             guard.write(word(&record[..4]), word(&record[8..]))?;
         }
-        wait_graphics(guard, GR_STATUS, 1)?;
+        wait_graphics(guard, GR_STATUS, 1, WAIT_SITE_CONTEXT)?;
         let saved_timeout = guard.read(IDLE_TIMEOUT)?;
         guard.write(IDLE_TIMEOUT, 0)?;
         let setup = topology
             .program_context_buffers(guard, buffer_base)
             .and_then(|()| topology.program_context_topology(guard))
-            .and_then(|()| wait_graphics(guard, GR_STATUS, 1))
+            .and_then(|()| wait_graphics(guard, GR_STATUS, 1, WAIT_SITE_BUFFERS))
             .and_then(|()| self.program_bundles(guard));
         let timeout_restore = guard.write(IDLE_TIMEOUT, saved_timeout);
         timeout_restore.and(setup)?;
@@ -224,7 +276,7 @@ impl GoldenInit {
             let value = guard.read(0x408840)?;
             guard.write(0x408840, value & !3)?;
         }
-        wait_graphics(guard, GR_STATUS, 1)?;
+        wait_graphics(guard, GR_STATUS, 1, WAIT_SITE_METHODS)?;
 
         let pipe_count = topology.num_tpc_per_gpc()[0];
         if guard.read(0x406028)? != pipe_count
@@ -240,21 +292,39 @@ impl GoldenInit {
     #[inline(never)]
     fn program_bundles(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         guard.write(0x400208, 0x8000_0000)?;
+        let pci = guard.pci_token();
         let result = (|| {
             let (records, _) = self.bundles.bytes().as_chunks::<8>();
+            unsafe { nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_COUNT, records.len() as u32) };
             let mut previous = None;
-            for record in records {
+            for (index, record) in records.iter().enumerate() {
                 let address = word(&record[..4]);
                 let data = word(&record[4..]);
                 if previous != Some(data) {
                     guard.write(0x400204, data)?;
                     previous = Some(data);
                 }
+                if address as u16 == 0xe100 {
+                    // Name the record whose idle wait stalls a signed-runtime
+                    // bring-up (index and full address, not just the low half
+                    // the gate matches on) and sample the two words before it is
+                    // queued. The legacy pre-GO_IDLE record waits at this same
+                    // record and finds GR already busy, so the signed-runtime
+                    // state has to be read at the same point to be comparable.
+                    let status = guard.read(GR_STATUS).unwrap_or(u32::MAX);
+                    let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
+                    unsafe {
+                        nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_INDEX, index as u32);
+                        nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_ADDRESS, address);
+                        nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_STATUS, status);
+                        nv_rs_bringup_note(pci, NOTE_GR_BUNDLE_HEAD_ACTIVITY, activity);
+                    }
+                }
                 guard.write(0x400200, address)?;
                 if address as u16 == 0xe100 {
-                    wait_graphics(guard, GR_STATUS, 1)?;
+                    wait_graphics(guard, GR_STATUS, 1, WAIT_SITE_BUNDLE_HEAD)?;
                 }
-                wait_graphics(guard, GR_ACTIVITY, 4)?;
+                wait_graphics(guard, GR_ACTIVITY, 4, WAIT_SITE_BUNDLE_RECORD)?;
             }
             Ok(())
         })();
@@ -266,15 +336,76 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// Records the words that decide whether the front end can drain, at the moment
+/// a graphics idle wait gives up. It is best effort: an unreadable word is
+/// logged as `0xffffffff` and marked in the unusable mask, and the value the
+/// caller returns never changes.
 #[inline(never)]
-fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Result<(), i32> {
+fn note_graphics_stall(
+    guard: &mut LockedGpuRegisters,
+    site: u32,
+    waited: u32,
+    busy: u32,
+    last: u32,
+    elapsed_ms: u32,
+) {
+    let pci = guard.pci_token();
+    let mut unusable = 0u32;
+    for (index, address) in GR_STALL_DUMP.iter().enumerate() {
+        let value = guard.read(*address).unwrap_or(u32::MAX);
+        // The reject rule `read_pri_status` applies to a waited word.
+        if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+            unusable |= 1 << index;
+        }
+        unsafe { nv_rs_bringup_note(pci, NOTE_GR_STALL_DUMP + index as u32, value) };
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_SITE, site);
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_REGISTER, waited);
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_BUSY, busy);
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_LAST, last);
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_ELAPSED_MS, elapsed_ms);
+        nv_rs_bringup_note(pci, NOTE_GR_WAIT_STATE_UNUSABLE, unusable);
+    }
+}
+
+/// Waits for `busy` bits of `status` to clear. A timeout is reported twice: the
+/// note names the site, the waited register and mask, the last word read and the
+/// elapsed time, and [`note_graphics_stall`] adds the engine state. A word the
+/// MMIO path rejects is noted as well, so a dead read is not mistaken for a slow
+/// engine.
+#[inline(never)]
+fn wait_graphics(
+    guard: &mut LockedGpuRegisters,
+    status: u32,
+    busy: u32,
+    site: u32,
+) -> Result<(), i32> {
     let mut clock = LinuxClock;
     let start = clock.monotonic_ns();
+    let mut last = u32::MAX;
     loop {
-        if super::gp107_firmware::read_pri_status(guard, status)? & busy == 0 {
-            return Ok(());
+        match super::gp107_firmware::read_pri_status(guard, status) {
+            Ok(value) => {
+                if value & busy == 0 {
+                    return Ok(());
+                }
+                last = value;
+            }
+            Err(error) => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        guard.pci_token(),
+                        NOTE_GR_WAIT_REJECTED,
+                        error.unsigned_abs(),
+                    )
+                };
+                return Err(error);
+            }
         }
-        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+        let elapsed = clock.monotonic_ns().wrapping_sub(start);
+        if elapsed >= 2_000_000_000 {
+            note_graphics_stall(guard, site, status, busy, last, (elapsed / 1_000_000) as u32);
             return Err(-110);
         }
         unsafe { nv_rs_os_schedule_tick() };

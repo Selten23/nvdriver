@@ -1812,6 +1812,17 @@ const NOTE_GP100_INFOROM_SIZE: u32 = 0x4c47_03b2;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP100_INFOROM_OBJECTS: u32 = 0x4c47_03b3;
 
+/// Legacy-activation evidence. The signed GP107 runtime asks for the legacy
+/// publisher only after its graphics transaction has finished, so an entry note
+/// without the activated note separates a failed GR bring-up from a refused or
+/// completed legacy handover.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_ENTRY: u32 = 0x4c47_0608;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_REFUSED_P104: u32 = 0x4c47_0609;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_ACTIVATED: u32 = 0x4c47_060a;
+
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
@@ -2291,7 +2302,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
+        nv_rs_bringup_note(pci, NOTE_LEGACY_ENTRY, gpu_id);
         if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_REFUSED_P104, 1);
             return Err(-16);
         }
         // A reservation requires the generation-bearing GP104 descriptor.
@@ -2318,6 +2331,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             graphics,
             golden_image,
         )?;
+        nv_rs_bringup_note(pci, NOTE_LEGACY_ACTIVATED, 1);
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];

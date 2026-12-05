@@ -61,6 +61,22 @@ def model_timeout_seconds(default=50):
         return int(cmdline_value("pascal_model_timeout", ""))
     except ValueError:
         return default
+
+
+def identity_timeout_seconds(default=90):
+    """The CUDA identity budget: 90 s unless the cmdline asks for more.
+
+    The guest's first cuInit runs the whole signed-runtime bring-up twice on a
+    never-POSTed card (a cold attempt with Devinit, then a warm one): the
+    P104-100 needed about 34 s of drive time before libcuda could answer at all,
+    and the old 15 s cut the run off before the kernel had any verdict to report.
+    90 s is about 2.5x that measurement and still leaves the smoke's remaining
+    phases inside pascal_runtime_guest.py's 125 s bound on the whole run; the
+    budget catches a hang, it does not measure the bring-up."""
+    try:
+        return int(cmdline_value("pascal_identity_timeout", ""))
+    except ValueError:
+        return default
 CUDA_CALLS = (
     "cuInit", "cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxSetCurrent",
     "cuMemAlloc_v2", "cuMemsetD8_v2", "cuMemcpyDtoH_v2", "verify_4096_bytes",
@@ -425,7 +441,7 @@ def run_guest(args):
     args.output.mkdir()
     worker = [sys.executable, str(Path(__file__).resolve()), "_identity"]
     worker += [bdfs[card] for card, _ in expected]
-    rc, found, _ = run_capture(worker, env, 15, args.output, "identity")
+    rc, found, _ = run_capture(worker, env, identity_timeout_seconds(), args.output, "identity")
     selected = found.strip().split(",")
     if rc or len(selected) != count or not all(part.isdigit() for part in selected):
         raise Refused("could not select a CUDA ordinal for every guest BDF")
