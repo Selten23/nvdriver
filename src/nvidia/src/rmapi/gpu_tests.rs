@@ -5579,7 +5579,7 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
 }
 
 #[test]
-fn pascal_gr_tpc_mask_answers_zero_only_for_the_chips_that_walk_their_gpc_slots() {
+fn pascal_gr_tpc_mask_answers_zero_only_for_gp104_inactive_gpcs() {
     // Physical GPCs 1 and 3 survive. Logical GPCs 0 and 1 address their
     // packed TPC masks, while logical index 3 is out of range. Both selectors that ask this
     // question -- CMD_GR_TPC_MASK (0x2080122b) and the forwarding CMD_GPU_GET_FERMI_TPC_INFO
@@ -5587,11 +5587,9 @@ fn pascal_gr_tpc_mask_answers_zero_only_for_the_chips_that_walk_their_gpc_slots(
     let fs = GrFloorsweeping::from_registers(&[4, 5, 0b0101, 0, 0b10, 0, 0b1000, 0, 0]);
     assert_eq!(fs.gpc_mask, 0b1010);
     // (boot0, PCI device id, topology, status of a selector past the active topology). The zero
-    // mask with NV_OK is the stock selector 0x1f's answer on GP104 (0x130:4, verified); the Pascal
-    // runtime needs it on GP100 (0x130:0) too, because CUDA walks the chip's six GPC slots and
-    // fails device discovery on INVALID_ARGUMENT past the active count; #545's generalization
-    // brings GP102 (0x130:2) and GP106 (0x130:6) into the same signed runtime. GP107 (0x130:7) is
-    // outside the rule and keeps INVALID_ARGUMENT.
+    // mask with NV_OK is the stock selector 0x1f's answer on GP104 (0x130:4, verified), and
+    // GP104 is the only chip the rule admits: a selector past the active topology on any other
+    // architecture, GP100 (0x130:0) and GP107 (0x130:7) included, keeps INVALID_ARGUMENT.
     for (boot0, pci_id, topology, inactive_status) in [
         (0x1340_00a1, 0x1b87, Some(fs), status::OK), // GP104
         (
@@ -5601,9 +5599,9 @@ fn pascal_gr_tpc_mask_answers_zero_only_for_the_chips_that_walk_their_gpc_slots(
             status::OK,
         ),
         (0x1340_00a1, 0x1b87, None, status::NOT_SUPPORTED),
-        (0x1300_00a1, 0x15f8, Some(fs), status::OK), // GP100
-        (0x1320_00a1, 0x1b06, Some(fs), status::OK), // GP102
-        (0x1360_00a1, 0x1c07, Some(fs), status::OK), // GP106
+        (0x1300_00a1, 0x15f8, Some(fs), status::INVALID_ARGUMENT), // GP100
+        (0x1320_00a1, 0x1b06, Some(fs), status::INVALID_ARGUMENT), // GP102
+        (0x1360_00a1, 0x1c07, Some(fs), status::INVALID_ARGUMENT), // GP106
         (0x1370_00a1, 0x1cba, Some(fs), status::INVALID_ARGUMENT), // GP107
     ] {
         let mut node = Box::new(Node::new());

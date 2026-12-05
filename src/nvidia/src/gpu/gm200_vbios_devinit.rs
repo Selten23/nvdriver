@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn rejects_gp104_identity_in_legacy_pcir() {
         let mut b = fixture();
-        put16(&mut b, 0x46, 0x1b87);
+        put16(&mut b, 0x46, crate::gpu::vbios_devinit::P104_100);
         assert_eq!(parse(&b), Err(Error::UnsupportedImages));
     }
 

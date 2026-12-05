@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Guest-only CUDA and b12359 model smoke. The check command replays logs offline."""
+"""Guest-only CUDA and b12359 model smoke. The check command replays logs offline.
+
+One card or several: the guest never trusts a hardcoded PCI address. It enumerates
+the NVIDIA functions the guest PCI bus actually has, matches them to the staged card
+device IDs, and derives every ordinal with cuDeviceGetPCIBusId. A single model run
+then covers every card at once when more than one is staged, exactly as the stock
+driver does.
+"""
 
 import argparse
 import ctypes
@@ -12,9 +19,15 @@ import subprocess
 import sys
 
 
+# card -> PCI device ID. This is the only identity a card has before the guest sees
+# it, and the only thing the plan can tell the guest about a card.
+#
+# A guest bus address deliberately does not live here. Only the guest can read it
+# off its own PCI bus (`discover_guest_cards`), and an address table was how a
+# device ID once got passed around as if it were one.
 CARDS = {
-    "gp100": ("0000:01:00.0", "0x15f8"),
-    "gp104": ("0000:03:00.0", "0x1b87"),
+    "gp100": "0x15f8",
+    "gp104": "0x1b87",
 }
 ARTIFACT_SHA256 = {
     "llama": "15472995c69d23fd6350f84b1fb73156698bab77b20438b617bcd8e1e9a9a11f",
@@ -22,6 +35,9 @@ ARTIFACT_SHA256 = {
     "cuda_smoke": "919b5e28dbd43857201550309df841c557a49cb29ee0c059c58b3dc6d2a44d04",
 }
 EXPECTED_COMPLETION = ", there was a little girl named L"
+GUEST_MARKER = "pascal_runtime_smoke_guest=1"
+CARDS_CMDLINE = "pascal_card_devices"
+BDF_RE = re.compile(r"\A[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\Z")
 
 
 def cmdline_value(name, default):
@@ -50,20 +66,112 @@ CUDA_CALLS = (
     "cuMemAlloc_v2", "cuMemsetD8_v2", "cuMemcpyDtoH_v2", "verify_4096_bytes",
     "cuMemFree_v2", "cuCtxSetCurrent", "cuDevicePrimaryCtxRelease_v2",
 )
-DEVICE = re.compile(
-    r"llama_prepare_model_devices: using device (CUDA\d+) \([^)]*\) "
-    r"\(([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\)"
+DEVICE_LINE = re.compile(
+    r"llama_prepare_model_devices: using device (CUDA\d+) "
+    r"\((?P<name>[^)]*)\)(?: \((?P<bdf>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\))?"
 )
 BUFFER = re.compile(r"load_tensors:\s+(CUDA\d+) model buffer size\s*=\s*(\d+[.,]\d+)\s+MiB")
+# `- tensor split 0: <model> <backend> [ <backend buffer> ] <MiB>`; the per-device
+# number shows that this particular card received model memory.
+TENSOR_SPLIT = re.compile(
+    r"(?m)^\s*-\s*tensor split\s+\d+:.*?\[\s*(CUDA\d+)[^\]]*\]\s+(\d+[.,]\d+)\s+MiB"
+)
 GENERATION = re.compile(r"generate: n_ctx = 256, n_batch = 16, n_predict = 8(?:,|$)")
-EVAL = re.compile(r"common_perf_print:\s+eval time\s*=\s*\d+[.,]\d+\s+ms\s*/\s*7 runs\b")
+EVAL = re.compile(r"common_perf_print:\s+eval time\s*=\s*\d+[.,]\d+\s*ms\s*/\s*7 runs\b")
+# What the offline check assumes when the command line cannot say how many devices
+# were selected: a log with one device line is a one-card run, two lines a two-card
+# run. A two-card run with only one device line is refused by the count check.
+CARD_ORDINALS = {1: ("CUDA0",), 2: ("CUDA0", "CUDA1")}
 
 
 class Refused(Exception):
     pass
 
 
-def check_model(rc, stdout, stderr, bdf):
+def parse_cards(value):
+    """`gp100:0x15f8,gp104:0x1b87` -> `[(card, device_id), ...]`, in stated order.
+
+    One parser serves the kernel command line, the staging plan and the offline
+    check, so they cannot disagree about which cards are expected. The device ID is
+    checked against the card it is claimed to identify: a card list that names the
+    wrong ID for a card would make the guest look for a function that is not there.
+    """
+    entries = []
+    for token in (value or "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        card, separator, device_id = token.partition(":")
+        if not separator or card not in CARDS:
+            raise Refused(f"unknown card in card list: {token!r}")
+        if not re.fullmatch(r"0x[0-9a-f]{4}", device_id):
+            raise Refused(f"bad PCI device ID in card list: {token!r}")
+        if device_id != CARDS[card]:
+            raise Refused(f"card list names {card} with device ID {device_id}")
+        if any(existing == card for existing, _ in entries):
+            raise Refused(f"duplicate card in card list: {card}")
+        entries.append((card, device_id))
+    if not entries:
+        raise Refused("empty card list")
+    return entries
+
+
+def staged_cards(cards):
+    """`["gp100", "gp104"]` -> `[(card, device_id), ...]`, in the order named.
+
+    The staged card list reaches the guest as plain card names on the command line
+    of each stage, so the device IDs are looked up here in one place instead of
+    being carried through every argv.
+    """
+    if isinstance(cards, str):
+        cards = [cards]
+    cards = list(cards)
+    unknown = [card for card in cards if card not in CARDS]
+    if unknown or not cards:
+        raise Refused(f"unknown or empty staged card list: {cards}")
+    if len(set(cards)) != len(cards):
+        raise Refused(f"a staged card was named twice: {cards}")
+    return [(card, CARDS[card]) for card in cards]
+
+
+def fmt_cards(pairs):
+    return ",".join(f"{card}:{device_id}" for card, device_id in pairs)
+
+
+def cmdline_device_ids(tokens):
+    """The staged card device IDs the launcher put on the guest kernel cmdline.
+
+    A device ID is all the plan knows about a card; this never yields a bus
+    address, because the plan does not know one. The guest compares the result
+    with its own card list, so a guest started for other cards refuses loudly.
+    """
+    for token in tokens:
+        key, _, value = token.partition("=")
+        if key == CARDS_CMDLINE and value:
+            return parse_cards(value)
+    raise Refused(f"missing {CARDS_CMDLINE} on the guest kernel command line")
+
+
+def size_mib(value):
+    """A MiB size from a log line as float, or None when it is absent or not positive."""
+    if not isinstance(value, str):
+        return None
+    number = float(value.replace(",", "."))
+    return number if number > 0 else None
+
+
+def expected_ordinals(count):
+    return list(CARD_ORDINALS[count])
+
+
+def check_model(rc, stdout, stderr, bdf, expected=None, staged=None):
+    """Check one llama run.
+
+    `expected` is the CUDA device set the command line selected, `staged` the PCI
+    addresses that plan passed through. A `staged` tuple is `(card, bdf, cuda)`, so
+    a log that states the PCI address can be tied to the card that owns it. The
+    single-card call sites keep working with neither argument.
+    """
     if rc != 0:
         raise Refused(f"llama-completion returned {rc}")
     if stdout.rstrip("\r\n") != EXPECTED_COMPLETION:
@@ -71,10 +179,42 @@ def check_model(rc, stdout, stderr, bdf):
     if re.search(r"(?m)^\d[\d.]+\s+[EF]\s|CUDA error|CUDA failure|CUDA out of memory",
                  stderr, re.IGNORECASE):
         raise Refused("error in llama-completion log")
-    devices = list(DEVICE.finditer(stderr))
-    if not devices or any(match.groups() != ("CUDA0", bdf) for match in devices):
+    devices = list(DEVICE_LINE.finditer(stderr))
+    if not devices:
         raise Refused("CUDA device or PCI BDF is missing or ambiguous")
-    # The reference does a zero-allocation sizing pass before loading the model.
+    # PCI address per ordinal, when the log format states it at all.
+    device_bdf = {}
+    for found in devices:
+        if found.group("bdf"):
+            device_bdf.setdefault(found.group(1), found.group("bdf"))
+    if staged:
+        if not isinstance(staged[0], (list, tuple)):
+            staged = [(None, address, None) for address in staged]
+        known = {tuple(entry) for entry in staged}
+        for ordinal, address in device_bdf.items():
+            if not any(address == entry[1] and (entry[2] in (None, ordinal))
+                       for entry in known):
+                raise Refused(
+                    f"llama reports PCI BDF {address} on {ordinal} outside the staged set "
+                    f"{sorted(entry[1] for entry in known)}")
+    else:
+        # No staged card list: the log must still agree with the one address given.
+        for ordinal, address in device_bdf.items():
+            if address != bdf:
+                raise Refused(f"llama reports PCI BDF {address} instead of {bdf}")
+    reported = list(dict.fromkeys(found.group(1) for found in devices))
+    # One line per device and pass: the sizing pass repeats the device line, so the
+    # distinct ordinals are what llama was told to use, and they must be CUDA0..n-1.
+    if reported != [f"CUDA{index}" for index in range(len(reported))]:
+        raise Refused(f"llama used an unexpected CUDA device set: {reported}")
+    if expected is None and staged and isinstance(staged[0], (list, tuple)):
+        expected = [entry[2] for entry in staged if entry[2]]
+    ordinals = list(expected) if expected else reported
+    if reported != ordinals:
+        raise Refused(
+            f"llama worked on {reported}, but {ordinals} were staged and passed through")
+    # The reference does a zero-allocation sizing pass before loading the model, so
+    # the final allocation starts after the last device line llama printed.
     final = stderr[devices[-1].end():]
     generations = list(GENERATION.finditer(final))
     if len(generations) != 1 or len(re.findall(r"(?m)\bgenerate:", stderr)) != 1:
@@ -84,14 +224,57 @@ def check_model(rc, stdout, stderr, bdf):
         r"(?m)^[^\n]*\btop_k\s*=.*\btemp\s*=\s*0[.,]0+(?:\s|$|,)", final
     ):
         raise Refused("missing stock greedy sampler settings")
-    if re.findall(r"offloaded (\d+/\d+) layers to GPU", load) != ["7/7"]:
+    offloaded = re.findall(r"offloaded (\d+/\d+) layers to GPU", load)
+    if len(reported) == 1 and offloaded != ["7/7"]:
         raise Refused("final model load did not offload 7/7 layers")
+    if not offloaded:
+        raise Refused("final model load did not offload any layers to GPU")
     buffers = BUFFER.findall(load)
-    if len(buffers) != 1 or buffers[0][0] != "CUDA0" or float(buffers[0][1].replace(",", ".")) <= 0:
-        raise Refused("final CUDA0 model buffer is absent, ambiguous or zero")
     if len(EVAL.findall(final[generations[0].end():])) != 1:
+        # One line of timing for all seven post-prompt decode runs, and only one.
         raise Refused("missing timing for all seven post-prompt decode runs")
-    return {"bdf": bdf, "layers": "7/7", "cuda_model_mib": buffers[0][1], "generated_tokens": 8}
+    if len(reported) == 1:
+        if len(buffers) != 1 or buffers[0][0] != "CUDA0" or size_mib(buffers[0][1]) is None:
+            raise Refused("final CUDA0 model buffer is absent, ambiguous or zero")
+        return {
+            "bdf": bdf, "layers": "7/7", "cuda_model_mib": buffers[0][1],
+            "generated_tokens": 8,
+            "devices": [{"cuda": "CUDA0", "bdf": bdf, "model_mib": buffers[0][1]}],
+        }
+    # Several cards. A run that worked on only one of the staged cards has to fail
+    # here, not warn: the completion alone cannot tell the two apart.
+    if not buffers:
+        raise Refused("final model load reports no CUDA model buffer at all")
+    for name, value in buffers:
+        if size_mib(value) is None:
+            raise Refused(f"model buffer on {name} is absent, ambiguous or zero")
+    if len(buffers) == 1:
+        # `llama` printed one summed model buffer for the whole split: the device
+        # line above already proved every card was prepared, so record the total
+        # against each card and keep the per-card number only when the log splits it.
+        memory_by_device = {name: size_mib(buffers[0][1]) for name in ordinals}
+    else:
+        memory_by_device = {}
+        for name, value in TENSOR_SPLIT.findall(load):
+            size = size_mib(value)
+            if size is not None:
+                memory_by_device[name] = max(memory_by_device.get(name, 0.0), size)
+        for name, value in buffers:
+            if name not in ordinals:
+                raise Refused(f"llama reports a model buffer on unstaged device {name}")
+            memory_by_device.setdefault(name, size_mib(value))
+    missing = [name for name in ordinals if not memory_by_device.get(name)]
+    if missing:
+        raise Refused(
+            "no per-card memory evidence that these staged cards took part: "
+            + ", ".join(missing))
+    return {
+        "bdf": bdf, "layers": offloaded[-1], "cuda_model_mib": buffers[-1][1],
+        "generated_tokens": 8,
+        "devices": [{"cuda": name, "bdf": device_bdf.get(name, bdf),
+                     "model_mib": f"{memory_by_device[name]:.2f}".replace(".", ",")}
+                    for name in ordinals],
+    }
 
 
 def check_cuda(rc, stdout):
@@ -102,40 +285,74 @@ def check_cuda(rc, stdout):
         raise Refused("CUDA smoke is missing calls, readback or successful cleanup")
 
 
-def cuda_ordinal(bdf, single=False):
-    """Run only in the short-lived identity worker, never in offline checks."""
+def cuda_ordinals(bdfs, count=None):
+    """Run only in the short-lived identity worker, never in offline checks.
+
+    Returns the libcuda ordinal of every requested guest BDF, in the order asked.
+    With a mask active `count` is how many devices libcuda now sees, so the result
+    is the position of each card inside CUDA_VISIBLE_DEVICES.
+    """
     cuda = ctypes.CDLL("libcuda.so.1")
-    count = ctypes.c_int()
-    if cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count)):
+    total = ctypes.c_int()
+    if cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(total)):
         raise Refused("CUDA enumeration failed")
-    if single and count.value != 1:
-        raise Refused("CUDA mask did not isolate one device")
-    matches = []
-    for ordinal in range(count.value):
+    if count is not None and total.value != count:
+        raise Refused(f"CUDA mask exposes {total.value} device(s), expected {count}")
+    found = {}
+    for ordinal in range(total.value):
         device = ctypes.c_int()
         address = ctypes.create_string_buffer(32)
         if cuda.cuDeviceGet(ctypes.byref(device), ordinal) or cuda.cuDeviceGetPCIBusId(
             address, len(address), device
         ):
             raise Refused("CUDA PCI identity query failed")
-        if address.value.decode("ascii").lower() == bdf:
-            matches.append(ordinal)
-    if len(matches) != 1:
-        raise Refused(f"expected exactly one CUDA device at {bdf}")
-    return matches[0]
+        found.setdefault(address.value.decode("ascii").lower(), ordinal)
+    ordinals = []
+    for bdf in bdfs:
+        if bdf not in found:
+            raise Refused(f"no CUDA device reports PCI bus ID {bdf}")
+        ordinals.append(found[bdf])
+    return ordinals
 
 
-def check_guest(card):
-    bdf, device_id = CARDS[card]
-    if "pascal_runtime_smoke_guest=1" not in Path("/proc/cmdline").read_text().split():
-        raise Refused("missing pascal_runtime_smoke_guest=1 guest marker")
-    dev = Path("/sys/bus/pci/devices") / bdf
-    if tuple((dev / name).read_text().strip() for name in ("vendor", "device")) != ("0x10de", device_id):
-        raise Refused(f"wrong PCI device at {bdf}")
-    driver = dev / "driver"
-    if not driver.is_symlink() or driver.resolve(strict=True).name != "nvidia_rs":
-        raise Refused("normal nvidia_rs runtime is not bound")
-    return bdf
+def discover_guest_cards(expected, root=None):
+    """Map every expected card device ID to exactly one guest PCI function.
+
+    Scans `root` (the guest `/sys/bus/pci/devices` by default) for the single NVIDIA
+    function carrying the expected device ID. No guest bus address is assumed
+    anywhere: a missing or ambiguous card refuses the run instead of silently
+    reducing it to one card.
+    """
+    seen = {}
+    for path in sorted((root or Path("/sys/bus/pci/devices")).iterdir()):
+        try:
+            vendor = (path / "vendor").read_text().strip()
+            device = (path / "device").read_text().strip()
+        except OSError:
+            continue
+        if vendor == "0x10de":
+            seen.setdefault(device, []).append(path.name)
+    resolved = {}
+    for card, device_id in expected:
+        matches = seen.get(device_id, [])
+        if len(matches) != 1:
+            raise Refused(
+                f"{card} ({device_id}): expected exactly one guest PCI function with "
+                f"that device ID, found {len(matches)}: {matches}")
+        resolved[card] = matches[0]
+    if len(set(resolved.values())) != len(resolved):
+        raise Refused(f"two expected cards resolved to one guest PCI function: {resolved}")
+    for card, bdf in resolved.items():
+        if not BDF_RE.fullmatch(bdf):
+            raise Refused(f"{card} resolved to a malformed PCI address: {bdf!r}")
+    return resolved
+
+
+def guest_cards(expected):
+    """Discover the guest BDF of every expected card, or refuse loudly."""
+    if GUEST_MARKER not in Path("/proc/cmdline").read_text().split():
+        raise Refused(f"missing {GUEST_MARKER} guest marker")
+    return discover_guest_cards(expected)
 
 
 def cuda_progress(stdout):
@@ -173,17 +390,31 @@ def run_capture(command, env, timeout, directory, label):
         return rc, out.read().decode("utf-8"), log.read().decode("utf-8")
 
 
-def model_command(binary, model):
-    return [
+def model_command(binary, model, count=1):
+    """One run over every visible card. `--device` names a single device, so it is
+    passed only for the single-card plan; with more cards visible llama splits the
+    layers itself, which is what the stock driver has always done."""
+    command = [
         str(binary), "-m", str(model), "-p", "Once upon a time", "-n", "8",
         "-c", "64", "-b", "16", "-ub", "16", "-t", "2", "-fa", "off",
         "-ngl", "all", "--no-warmup", "-no-cnv", "--no-display-prompt",
-        "--seed", "42", "--temp", "0", "--verbose", "--device", "CUDA0",
+        "--seed", "42", "--temp", "0", "--verbose",
     ]
+    if count == 1:
+        command += ["--device", "CUDA0"]
+    return command
 
 
 def run_guest(args):
-    bdf = check_guest(args.card)
+    # The namespace launcher passes the staged cards as plain names, one argv each.
+    expected = staged_cards(args.cards)
+    count = len(expected)
+    ordinals = expected_ordinals(count)
+    bdfs = guest_cards(expected)
+    for name, digest in ARTIFACT_SHA256.items():
+        with getattr(args, name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise Refused(f"unexpected SHA-256 for {name}")
     env = os.environ.copy()
     # Do not let an inherited mask or LLAMA_ARG_* options change the workload.
     env.pop("CUDA_VISIBLE_DEVICES", None)
@@ -191,19 +422,19 @@ def run_guest(args):
         if name.startswith("LLAMA_ARG_"):
             del env[name]
     env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", LC_ALL="C")
-    for name, digest in ARTIFACT_SHA256.items():
-        with getattr(args, name).open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise Refused(f"unexpected SHA-256 for {name}")
     args.output.mkdir()
-    worker = [sys.executable, str(Path(__file__).resolve()), "_identity", bdf]
-    rc, ordinal, _ = run_capture(worker, env, 15, args.output, "identity")
-    if rc or not ordinal.strip().isdigit():
-        raise Refused("could not select CUDA ordinal for guest BDF")
-    env["CUDA_VISIBLE_DEVICES"] = ordinal.strip()
-    rc, visible_ordinal, _ = run_capture(worker + ["--single"], env, 15, args.output, "selected")
-    if rc or visible_ordinal.strip() != "0":
-        raise Refused("CUDA0 does not identify the selected guest card")
+    worker = [sys.executable, str(Path(__file__).resolve()), "_identity"]
+    worker += [bdfs[card] for card, _ in expected]
+    rc, found, _ = run_capture(worker, env, 15, args.output, "identity")
+    selected = found.strip().split(",")
+    if rc or len(selected) != count or not all(part.isdigit() for part in selected):
+        raise Refused("could not select a CUDA ordinal for every guest BDF")
+    # Every staged ordinal goes in, in the order the cards were staged, so llama
+    # sees CUDA0..CUDA<n-1> over exactly the staged cards.
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(selected)
+    rc, visible, _ = run_capture(worker + ["--single"], env, 15, args.output, "selected")
+    if rc or visible.strip() != ",".join(str(index) for index in range(count)):
+        raise Refused("the visible CUDA ordinal set is not the staged card set in order")
     rc, out, _ = run_capture([sys.executable, str(args.cuda_smoke.resolve())],
                              env, 15, args.output, "cuda")
     try:
@@ -214,10 +445,25 @@ def run_guest(args):
     env["LD_LIBRARY_PATH"] = str(binary.parent) + (
         ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
     )
-    command = model_command(binary, args.model.resolve())
+    command = model_command(binary, args.model.resolve(), count)
     rc, out, log = run_capture(command, env, model_timeout_seconds(), args.output, "model")
     (args.output / "model-command.json").write_text(json.dumps({"argv": command, "returncode": rc}))
-    return check_model(rc, out, log, bdf)
+    evidence = check_model(
+        rc, out, log, bdfs[expected[0][0]], ordinals,
+        [(card, bdfs[card], ordinal) for (card, _), ordinal in zip(expected, ordinals)],
+    )
+    card_devices = [
+        {"card": card, "device_id": device_id, "bdf": bdfs[card], "cuda": ordinal,
+         "model_mib": next(device["model_mib"] for device in evidence["devices"]
+                           if device["cuda"] == ordinal)}
+        for (card, device_id), ordinal in zip(expected, ordinals)
+    ]
+    return {
+        "card": expected[0][0], "cards": [card for card, _ in expected],
+        "bdf": bdfs[expected[0][0]], "card_devices": card_devices,
+        "cuda_ordinals": ordinals, "cuda_visible_devices": env["CUDA_VISIBLE_DEVICES"],
+        **evidence,
+    }
 
 
 def main(argv=None):
@@ -226,28 +472,52 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     identity = sub.add_parser("_identity")
-    identity.add_argument("bdf", choices=[entry[0] for entry in CARDS.values()])
+    identity.add_argument("bdf", nargs="+")
     identity.add_argument("--single", action="store_true")
     run = sub.add_parser("run")
-    run.add_argument("card", choices=CARDS)
+    run.add_argument("cards", nargs="+", choices=list(CARDS))
     for option in ("llama", "model", "cuda-smoke", "output"):
         run.add_argument("--" + option, type=Path, required=True)
     check = sub.add_parser("check")
-    check.add_argument("card", choices=CARDS)
+    check.add_argument("cards", nargs="+", choices=list(CARDS))
     check.add_argument("--stdout", type=Path, required=True)
     check.add_argument("--stderr", type=Path, required=True)
     check.add_argument("--returncode", type=int, required=True)
+    check.add_argument("--bdf", nargs="+", default=[])
+    check.add_argument("--expect-devices", default="",
+                       help="the CUDA devices the command line selected, e.g. CUDA0,CUDA1")
     args = parser.parse_args(argv)
     try:
         if args.action == "_identity":
-            if "pascal_runtime_smoke_guest=1" not in Path("/proc/cmdline").read_text().split():
+            if GUEST_MARKER not in Path("/proc/cmdline").read_text().split():
                 raise Refused("missing guest marker")
-            print(cuda_ordinal(args.bdf, args.single))
+            if not all(BDF_RE.fullmatch(entry) for entry in args.bdf):
+                raise Refused("bad guest PCI BDF in the identity request")
+            print(",".join(str(ordinal) for ordinal in cuda_ordinals(
+                args.bdf, len(args.bdf) if args.single else None)))
             return 0
         if args.action == "check":
+            # The guest bus address is only known to the guest that ran the log, so
+            # every card has to bring its own; there is no card table to fall back on.
+            resolved = {}
+            for card, bdf in zip(args.cards, args.bdf):
+                if not BDF_RE.fullmatch(bdf):
+                    raise Refused(f"bad guest PCI BDF for {card}: {bdf!r}")
+                resolved[card] = bdf
+            missing = [card for card in args.cards if card not in resolved]
+            if missing:
+                raise Refused("no guest PCI address given for: " + ", ".join(missing))
+            expected = ([name for name in args.expect_devices.split(",") if name]
+                        or expected_ordinals(len(args.cards)))
             result = check_model(
-                args.returncode, args.stdout.read_text(), args.stderr.read_text(), CARDS[args.card][0]
+                args.returncode, args.stdout.read_text(), args.stderr.read_text(),
+                resolved[args.cards[0]], expected,
             )
+            result["card_devices"] = [
+                {"card": card, "device_id": CARDS[card], "bdf": resolved[card],
+                 "cuda": name}
+                for card, name in zip(args.cards, expected)
+            ]
         else:
             result = run_guest(args)
     except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:

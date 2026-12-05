@@ -21,6 +21,49 @@ pub const MAX_DEVINIT_DMA_BYTES: usize = 0x10000;
 /// Minimum PROM prefix covering image 0 + UEFI image 1 + image 2 Devinit ucode.
 pub const GV100_DEVINIT_PROM_BYTES: usize = 0x4_0000;
 
+/// PCI device ids of the Pascal boards this crate has a board-Devinit consumer for.
+///
+/// The same numbers sit on both sides of the ROM-identity check in
+/// [`parse_board_devinit`] (the PCIR device word must equal the device the caller is bound
+/// to), so they are named once here instead of being repeated as literals in the kernel.
+///
+/// * `TESLA_P100` (`0x15f8`) - GP100. Its own validated cold sequence
+///   (`kernel::pascal_devinit::run_on_legacy_path`) and the opt-in `gp100_cold_post` path.
+/// * `TESLA_P4` (`0x1bb3`) - GP104. The board the discrete first-open Devinit path was
+///   verified on (`kernel::devinit_bringup::gp104_runtime_vram`).
+/// * `P104_100` (`0x1b87`) - GP104, the same die sold headless. A cold sequence and a
+///   device-checking ROM parser already existed for it (`pascal_devinit`,
+///   `gp104_devinit::run_board_cold_devinit`, `parse_board_devinit`), but the first-open gate
+///   did not admit it, so the driver-side Devinit never ran and `LOCAL_MEMORY_RANGE` stayed at
+///   the zero a guest reads before POST (guest note `4c470026`).
+/// * `GTX_1070` (`0x1b81`) - GP104. The only board allowed to trust an already-populated
+///   `LOCAL_MEMORY_RANGE` before Devinit has run.
+pub const TESLA_P100: u16 = 0x15f8;
+pub const TESLA_P4: u16 = 0x1bb3;
+pub const P104_100: u16 = 0x1b87;
+pub const GTX_1070: u16 = 0x1b81;
+
+/// Whether the GP104 first-open Devinit path may run for this PCI device.
+///
+/// Everything else is refused here, before any PMU write, rather than being routed through
+/// a sibling sequence. Keep the set equal to the boards the executors understand: this gate
+/// admits the cold post in `kernel::devinit_bringup` (driven by the card's own PROM), and
+/// `kernel::pascal_devinit::run_on_legacy_path` re-derives the board from the ROM PCIR word
+/// before its replay, so a ROM that names another device is still refused there.
+pub fn gp104_devinit_admitted(device: u16) -> bool {
+    matches!(device, TESLA_P4 | P104_100 | GTX_1070)
+}
+
+/// Whether a firmware-initialized `LOCAL_MEMORY_RANGE` may be trusted before Devinit.
+///
+/// Only the GTX 1070 has been observed to report usable memory from a guest with no driver
+/// Devinit behind it. A P104-100 does not: the register reads zero until Devinit has run,
+/// and treating that sample as a capacity is what made `read_usable_bytes` return 0 and left
+/// CUDA with no ordinal. An unknown board is not posted until proven otherwise.
+pub fn gp104_trusts_preset_local_memory_range(device: u16) -> bool {
+    device == GTX_1070
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Truncated,
@@ -626,7 +669,7 @@ fn pcir_device(rom: &[u8]) -> Option<u16> {
 /// device id decoded from the ROM, so this entry point is not linked into the module.
 #[cfg(test)]
 pub(crate) fn parse_gp104_board_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
-    parse_board_devinit(raw, 0x1b87)
+    parse_board_devinit(raw, P104_100)
 }
 
 /// Parse the signed DEVINIT application from a board ROM after checking that the ROM
@@ -1802,6 +1845,27 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::vec;
+
+    /// The P104-100 is admitted to Devinit but never to the shortcut, and an unknown
+    /// neighbour stays refused: `0x1b82` is a GP104-class id this crate has no executor for,
+    /// so admitting it would send it into the cold sequence without a board match.
+    #[test]
+    fn gp104_admission_names_the_p104_100_and_refuses_unknown_ids() {
+        for device in [TESLA_P4, P104_100, GTX_1070] {
+            assert!(gp104_devinit_admitted(device), "{device:#06x}");
+        }
+        for device in [TESLA_P100, 0x1b82, 0x0000, u16::MAX] {
+            assert!(!gp104_devinit_admitted(device), "{device:#06x}");
+        }
+
+        assert!(gp104_trusts_preset_local_memory_range(GTX_1070));
+        for device in [TESLA_P4, P104_100, TESLA_P100, 0x1b82] {
+            assert!(
+                !gp104_trusts_preset_local_memory_range(device),
+                "{device:#06x}"
+            );
+        }
+    }
 
     #[test]
     fn p4_vram_requires_completed_post_and_valid_geometry() {

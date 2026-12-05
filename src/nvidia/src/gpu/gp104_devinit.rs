@@ -257,7 +257,7 @@ fn prepare_p104<'a>(
     io: &mut impl DevinitIo,
     board_rom: &'a [u8],
 ) -> Result<(u32, PascalDevinit<'a>, u32), DevinitError> {
-    prepare_board(io, board_rom, 0x1b87)
+    prepare_board(io, board_rom, vbios_devinit::P104_100)
 }
 
 fn prepare_board<'a>(
@@ -291,7 +291,7 @@ pub fn run_p104_cold_devinit(
     io: &mut impl DevinitIo,
     board_rom: &[u8],
 ) -> Result<u32, DevinitError> {
-    run_board_cold_devinit(io, board_rom, 0x1b87)
+    run_board_cold_devinit(io, board_rom, vbios_devinit::P104_100)
 }
 
 /// The same cold sequence for any Pascal board, with the expected PCI device supplied by
@@ -467,7 +467,8 @@ mod tests {
     fn rom() -> [u8; 0x800] {
         let mut rom = super::super::vbios_devinit::pascal_devinit_tests::pascal_fixture();
         let pcir = u16::from_le_bytes([rom[0x18], rom[0x19]]) as usize;
-        rom[pcir + 6..pcir + 8].copy_from_slice(&0x1b87u16.to_le_bytes());
+        rom[pcir + 6..pcir + 8]
+            .copy_from_slice(&super::super::vbios_devinit::P104_100.to_le_bytes());
         rom
     }
 
@@ -536,7 +537,8 @@ mod tests {
         let mut io = Mock::default();
         let mut other_rom = rom;
         let pcir = u16::from_le_bytes([rom[0x18], rom[0x19]]) as usize;
-        other_rom[pcir + 6..pcir + 8].copy_from_slice(&0x1b81u16.to_le_bytes());
+        other_rom[pcir + 6..pcir + 8]
+            .copy_from_slice(&super::super::vbios_devinit::GTX_1070.to_le_bytes());
         assert_eq!(
             run_p104_cold_devinit(&mut io, &other_rom),
             Err(DevinitError::Rom(vbios_devinit::Error::WrongPciDevice))

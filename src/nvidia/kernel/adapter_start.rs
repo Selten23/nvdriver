@@ -2949,6 +2949,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     };
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
+    // The chip is GP104 for every board in this arm; which boards may run the first-open
+    // Devinit, and which of them may trust an already-posted `LOCAL_MEMORY_RANGE`, is decided
+    // per PCI device id inside `gp104_runtime_vram`
+    // (`vbios_devinit::gp104_devinit_admitted`). A board outside that set returns `None` and
+    // is sized by the plain framebuffer probe below.
     #[cfg(not(nv_rs_edu_guest))]
     let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
