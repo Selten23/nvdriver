@@ -370,6 +370,15 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  if(offset==0x9a050c){*value=0x111;return 0;}
  if(offset>=0xa10000&&offset<=0xa38000&&!((offset-0xa10000)&0x7fff)){*value=0;return 0;}
  if(offset==0x20400){*value=30<<8;return 0;}
+ /* GV100 FB/L2 geometry registers (FbGeometry::REGISTERS) matching V100-SXM2-32GB
+  * (8 FBPs, 16 HBM2 FBPAs -> 4096-bit bus, 16 LTCs * 4 slices * 96 KiB = 6 MiB L2). */
+ if(offset==0x22438){*value=8;return 0;}
+ if(offset==0x2243c||offset==0x12006c){*value=16;return 0;}
+ if(offset==0x21d38||offset==0x21c14||offset==0x21c00){*value=0;return 0;}
+ if(offset==0x17e480){*value=4U<<28;return 0;}
+ if(offset==0x14058c||offset==0x17e58c){*value=(4U<<16)|96U;return 0;}
+ if(offset==0x9a0590){*value=7;return 0;}
+ if(offset==0x10f590){*value=0xbadf0000U;return 0;}
  return -ERANGE;
 }
 /* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is

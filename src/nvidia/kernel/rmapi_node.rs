@@ -339,6 +339,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
+            f.live_mclk_observed = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
@@ -1953,6 +1954,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -2149,6 +2151,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
+            f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
             // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
             // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`) and convert it
@@ -2159,6 +2162,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 use nv_rs_core::gpu::hbm_clock::{gp100_live_mclk_khz, GP100_TELEMETRY_COEFF_REG};
                 if let Some(khz) = gp100_live_mclk_khz(rd(u64::from(GP100_TELEMETRY_COEFF_REG))) {
                     f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
             }
         }
@@ -2376,6 +2380,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if facts.is_gp100() {

@@ -2313,6 +2313,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
             if let Some(khz) = mclk {
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
                     f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
                 if khz >= 1000 {
                     sample.mem_mhz = khz / 1000;

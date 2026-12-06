@@ -368,6 +368,364 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     }
 }
 
+/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
+/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable and its
+/// 8-bit checksum (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes.
+fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if prom_u8(rd32, off) == 0xff
+            && prom_u8(rd32, off + 1) == 0xb8
+            && prom_u8(rd32, off + 2) == b'B'
+            && prom_u8(rd32, off + 3) == b'I'
+            && prom_u8(rd32, off + 4) == b'T'
+            && prom_u8(rd32, off + 5) == 0x00
+        {
+            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
+            let tok_sz = u32::from(prom_u8(rd32, off + 9));
+            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
+            if hdr_sz >= 12
+                && tok_sz >= 6
+                && tok_cnt > 0
+                && tok_cnt <= 64
+                && off.saturating_add(hdr_sz) <= PROM_BYTES
+            {
+                let mut sum = 0u8;
+                let mut k = 0u32;
+                while k < hdr_sz {
+                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
+                    k += 1;
+                }
+                if sum == 0 {
+                    return Some((off, hdr_sz, tok_sz, tok_cnt));
+                }
+            }
+        }
+        off += 1;
+    }
+    None
+}
+
+/// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
+/// (`BIT 'C'` Clock Domains 3.0/3.5 + `BIT 'P'` P-state 5.0 / Virtual P-state 2.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosP0Clocks {
+    pub base_gpc_khz: u32,
+    pub boost_gpc_khz: u32,
+    pub cuda_max_gpc_khz: u32,
+    pub p0_mclk_khz: u32,
+}
+
+#[inline(always)]
+fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
+    u16::from_le_bytes([prom_u8(rd32, off), prom_u8(rd32, off + 1)])
+}
+
+#[inline(always)]
+fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
+    u32::from_le_bytes([
+        prom_u8(rd32, off),
+        prom_u8(rd32, off + 1),
+        prom_u8(rd32, off + 2),
+        prom_u8(rd32, off + 3),
+    ])
+}
+
+/// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain (`_nv060069rm`:
+/// BIT pointers past `image0_end` are shifted by the total UEFI/expansion image length).
+fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
+    let mut off = 0u32;
+    let mut image0_end = 0u32;
+    let mut expansion_delta = 0u32;
+    let mut idx = 0u32;
+    while idx < 4 && off + 0x1c <= PROM_BYTES {
+        if prom_u8(rd32, off) != 0x55 || prom_u8(rd32, off + 1) != 0xaa {
+            break;
+        }
+        let pcir_off = u32::from(prom_u16(rd32, off + 0x18));
+        let Some(pcir) = off.checked_add(pcir_off) else {
+            break;
+        };
+        if pcir + 0x18 > PROM_BYTES {
+            break;
+        }
+        if prom_u8(rd32, pcir) != b'P'
+            || prom_u8(rd32, pcir + 1) != b'C'
+            || prom_u8(rd32, pcir + 2) != b'I'
+            || prom_u8(rd32, pcir + 3) != b'R'
+        {
+            break;
+        }
+        let img_len = u32::from(prom_u16(rd32, pcir + 0x10)).saturating_mul(512);
+        if img_len == 0 {
+            break;
+        }
+        let code_type = prom_u8(rd32, pcir + 0x14);
+        let indicator = prom_u8(rd32, pcir + 0x15);
+        if off == 0 {
+            image0_end = img_len;
+        } else if code_type == 0x03 {
+            expansion_delta = expansion_delta.saturating_add(img_len);
+        }
+        if (indicator & 0x80) != 0 {
+            break;
+        }
+        let Some(next) = off.checked_add(img_len) else {
+            break;
+        };
+        off = next;
+        idx += 1;
+    }
+    (image0_end, expansion_delta)
+}
+
+#[inline(always)]
+fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
+    if raw_ptr == 0 {
+        return None;
+    }
+    let ptr = if image0_end != 0 && raw_ptr >= image0_end {
+        raw_ptr.checked_add(expansion_delta)?
+    } else {
+        raw_ptr
+    };
+    (ptr < PROM_BYTES).then_some(ptr)
+}
+
+/// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
+/// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
+/// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, and Virtual P-state 2.0 `_nv013055rm`)
+/// through 32-bit BAR0 reads with no stack ROM buffer.
+#[inline(never)]
+pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
+    const TOKEN_CLOCK: u8 = 0x43;
+    const TOKEN_PERF: u8 = 0x50;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
+
+    let mut clocks_table_raw = 0u32;
+    let mut perf_table_raw = 0u32;
+    let mut vpstate_raw = 0u32;
+
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        let tid = prom_u8(&mut rd32, p);
+        let tver = prom_u8(&mut rd32, p + 1);
+        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if tsize > PROM_BYTES - dptr {
+            continue;
+        }
+        if tid == TOKEN_CLOCK && tver == 2 && tsize >= 12 {
+            clocks_table_raw = prom_u32(&mut rd32, dptr + 0x08);
+        } else if tid == TOKEN_PERF && tver == 2 && tsize >= 4 {
+            perf_table_raw = prom_u32(&mut rd32, dptr);
+            if tsize >= 0x3c {
+                vpstate_raw = prom_u32(&mut rd32, dptr + 0x38);
+            }
+        }
+    }
+
+    // 1. Decode clock domain index map from BIT 'C'[2] (`clocksHAL` at header +4, `_nv059905rm`).
+    let cptr = adjust_prom_ptr(clocks_table_raw, image0_end, expansion_delta)?;
+    if cptr + 5 > PROM_BYTES {
+        return None;
+    }
+    let cver = prom_u8(&mut rd32, cptr);
+    let chsz = prom_u8(&mut rd32, cptr + 1);
+    if !matches!(cver, 0x10 | 0x35) || chsz < 5 {
+        return None;
+    }
+    let clocks_hal = prom_u8(&mut rd32, cptr + 4);
+    let (gpc_idx, gpc_div2, mclk_idx) = match clocks_hal {
+        0 | 1 => (0u32, true, 3u32), // GP100/GP102/GP104/GP106: clk[0]=GPC2CLK, clk[3]=MCLK
+        2 => (0u32, true, 2u32),     // GP107/GP108: clk[0]=GPC2CLK, clk[2]=MCLK
+        3..=9 => (0u32, false, 2u32), // GV100+: clk[0]=GPCCLK, clk[2]=MCLK
+        _ => return None,
+    };
+
+    // 2. Parse P-state Table 5.0 (`0x50`) for P0 (`level == 0x0f`).
+    let mut p0_gpc_nom = 0u32;
+    let mut p0_gpc_max = 0u32;
+    let mut p0_mclk_mhz = 0u32;
+    if let Some(pptr) = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta) {
+        if pptr < PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
+            // Maxwell P-state 4.0 uses a different layout; keep arch defaults instead of
+            // partially overlaying VPSTATE without P-state 5.0 validation.
+            return None;
+        }
+        if pptr + 10 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x50 {
+            let phsz = u32::from(prom_u8(&mut rd32, pptr + 1));
+            let bsz = u32::from(prom_u8(&mut rd32, pptr + 2));
+            let bcnt = u32::from(prom_u8(&mut rd32, pptr + 3));
+            let csz = u32::from(prom_u8(&mut rd32, pptr + 4));
+            let ccnt = u32::from(prom_u8(&mut rd32, pptr + 5));
+            let entry_stride = bsz.saturating_add(csz.saturating_mul(ccnt));
+            if phsz >= 10
+                && bsz >= 2
+                && bcnt <= 16
+                && csz >= 6
+                && ccnt <= 32
+                && gpc_idx < ccnt
+                && mclk_idx < ccnt
+            {
+                let mut pi = 0u32;
+                while pi < bcnt {
+                    let eo = pptr
+                        .saturating_add(phsz)
+                        .saturating_add(pi.saturating_mul(entry_stride));
+                    if eo.saturating_add(entry_stride) > PROM_BYTES {
+                        break;
+                    }
+                    if prom_u8(&mut rd32, eo) == 0x0f {
+                        let gpc_off = eo + bsz + gpc_idx * csz;
+                        let gpc_w0 = u32::from(prom_u16(&mut rd32, gpc_off)) & 0x3fff;
+                        let gpc_d1 = prom_u32(&mut rd32, gpc_off + 2);
+                        p0_gpc_nom = gpc_w0;
+                        p0_gpc_max = (gpc_d1 >> 14) & 0x3fff;
+
+                        let mclk_off = eo + bsz + mclk_idx * csz;
+                        let mclk_w0 = u32::from(prom_u16(&mut rd32, mclk_off)) & 0x3fff;
+                        let mclk_d1 = prom_u32(&mut rd32, mclk_off + 2);
+                        p0_mclk_mhz = mclk_w0.max((mclk_d1 >> 14) & 0x3fff);
+                        break;
+                    }
+                    pi += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Overlay Virtual P-state Table 2.0 (`0x20`/`0x21`, `_nv013055rm`) for Base / Boost / CUDA_MAX.
+    let mut vp_base_gpc = 0u32;
+    let mut vp_boost_gpc = 0u32;
+    let mut vp_cuda_gpc = 0u32;
+    let mut vp_mclk_mhz = 0u32;
+    if let Some(vptr) = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta) {
+        if vptr + 11 <= PROM_BYTES {
+            let vver = prom_u8(&mut rd32, vptr);
+            let vhsz = u32::from(prom_u8(&mut rd32, vptr + 1));
+            let vbsz = u32::from(prom_u8(&mut rd32, vptr + 2));
+            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 3));
+            let vcsz = u32::from(prom_u8(&mut rd32, vptr + 4));
+            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 5));
+            let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
+            if matches!(vver, 0x20 | 0x21)
+                && vhsz >= 11
+                && vptr.saturating_add(vhsz) <= PROM_BYTES
+                && vbsz >= 1
+                && vcsz >= 4
+                && vbcnt <= 32
+                && vccnt <= 32
+            {
+                let rated_idx = prom_u8(&mut rd32, vptr + 6); // semantic 0x11 RATED_TDP (Base)
+                let turbo_idx = prom_u8(&mut rd32, vptr + 7); // semantic 0x12 TURBO_BOOST
+                let boost_idx = prom_u8(&mut rd32, vptr + 8); // semantic 0x10 BOOST
+                let cuda_idx = if vhsz >= 12 {
+                    prom_u8(&mut rd32, vptr + 11) // semantic 0x13 CUDA_MAX
+                } else {
+                    0xff
+                };
+                let mut read_vp_clk = |idx: u8, clk_idx: u32| -> u32 {
+                    let idx_u32 = u32::from(idx);
+                    if idx_u32 >= vbcnt || clk_idx >= vccnt {
+                        return 0;
+                    }
+                    let co = vptr
+                        .saturating_add(vhsz)
+                        .saturating_add(idx_u32.saturating_mul(vstride))
+                        .saturating_add(vbsz)
+                        .saturating_add(clk_idx.saturating_mul(vcsz));
+                    if co.saturating_add(4) > PROM_BYTES {
+                        return 0;
+                    }
+                    prom_u32(&mut rd32, co) & 0x3fff
+                };
+                let raw_rated = read_vp_clk(rated_idx, gpc_idx);
+                let raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
+                let raw_boost = read_vp_clk(boost_idx, gpc_idx);
+                let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
+
+                vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
+                vp_boost_gpc = if raw_boost != 0 {
+                    raw_boost
+                } else if raw_turbo != 0 {
+                    raw_turbo
+                } else {
+                    raw_cuda
+                };
+                vp_cuda_gpc = if raw_cuda != 0 {
+                    raw_cuda
+                } else if raw_turbo != 0 {
+                    raw_turbo
+                } else {
+                    raw_boost
+                };
+                vp_mclk_mhz = read_vp_clk(rated_idx, mclk_idx);
+                if vp_mclk_mhz == 0 {
+                    vp_mclk_mhz = read_vp_clk(cuda_idx, mclk_idx);
+                }
+                if vp_mclk_mhz == 0 {
+                    vp_mclk_mhz = read_vp_clk(turbo_idx, mclk_idx);
+                }
+            }
+        }
+    }
+
+    let base_gpc_mhz = if vp_base_gpc != 0 {
+        vp_base_gpc
+    } else if p0_gpc_nom != 0 {
+        p0_gpc_nom
+    } else {
+        p0_gpc_max
+    };
+    let boost_gpc_mhz = if vp_boost_gpc != 0 {
+        vp_boost_gpc
+    } else {
+        p0_gpc_max
+    };
+    let cuda_max_gpc_mhz = if vp_cuda_gpc != 0 {
+        vp_cuda_gpc
+    } else {
+        p0_gpc_max
+    };
+    let mclk_mhz = if p0_mclk_mhz != 0 {
+        p0_mclk_mhz
+    } else {
+        vp_mclk_mhz
+    };
+
+    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
+    let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
+    let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
+
+    if !(100_000..=3_500_000).contains(&base_gpc_khz)
+        || !(100_000..=3_500_000).contains(&boost_gpc_khz)
+        || !(100_000..=3_500_000).contains(&cuda_max_gpc_khz)
+        || !(100_000..=10_000_000).contains(&p0_mclk_khz)
+    {
+        return None;
+    }
+
+    Some(VbiosP0Clocks {
+        base_gpc_khz,
+        boost_gpc_khz,
+        cuda_max_gpc_khz,
+        p0_mclk_khz,
+    })
+}
+
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` (v1 converter, 16-byte top params +
 /// `count * 8` nested list of `(index, data)` pairs) using live PROM BIT VBIOS version.
 #[inline(never)]
@@ -2626,5 +2984,172 @@ mod tests {
         assert!(is_gv11b_arch([0x150, 0xb, 0]));
         assert!(!is_gv11b_arch([0x150, 0x0, 0]));
         assert!(!is_gv11b_arch([0x140, 0xb, 0]));
+    }
+
+    #[test]
+    fn read_prom_vbios_p0_clocks_parses_pascal_p40_1080ti_and_volta_v100() {
+        // Build a synthetic PCI ROM with a 0x1000-byte x86 image 0 + 0x0800-byte UEFI image 1
+        // so BIT pointers > 0x1000 exercise the expansion-ROM delta shift (`_nv060069rm`).
+        let build_rom = |clocks_hal: u8,
+                         p0_gpc_nom: u16,
+                         p0_gpc_max: u16,
+                         p0_mclk: u16,
+                         vp_base_gpc: Option<u16>,
+                         vp_cuda_gpc: Option<u16>|
+         -> [u8; 0x3000] {
+            let mut rom = [0u8; 0x3000];
+            // Image 0 at 0x0000: len = 0x1000 (8 * 512), code_type = 0x00, ind = 0x00
+            rom[0] = 0x55;
+            rom[1] = 0xaa;
+            rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x40..0x44].copy_from_slice(b"PCIR");
+            rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+            rom[0x54] = 0x00;
+            rom[0x55] = 0x00;
+            // Image 1 at 0x1000: len = 0x0800 (4 * 512), code_type = 0x03 (UEFI), ind = 0x80
+            rom[0x1000] = 0x55;
+            rom[0x1001] = 0xaa;
+            rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x1040..0x1044].copy_from_slice(b"PCIR");
+            rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
+            rom[0x1054] = 0x03;
+            rom[0x1055] = 0x80;
+
+            // BIT header at 0x100 with 2 tokens: 'C' (0x43) and 'P' (0x50)
+            rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[0x108] = 12; // hdr_sz
+            rom[0x109] = 6; // tok_sz
+            rom[0x10a] = 2; // tok_cnt
+            let cksum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(cksum);
+            // Token 0: 'C' v2, size 12, dptr 0x200
+            rom[0x10c] = 0x43;
+            rom[0x10d] = 2;
+            rom[0x10e..0x110].copy_from_slice(&12u16.to_le_bytes());
+            rom[0x110..0x112].copy_from_slice(&0x0200u16.to_le_bytes());
+            // Token 1: 'P' v2, size 0x40, dptr 0x220
+            rom[0x112] = 0x50;
+            rom[0x113] = 2;
+            rom[0x114..0x116].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x116..0x118].copy_from_slice(&0x0220u16.to_le_bytes());
+
+            // BIT 'C'[2] clocks_table_ptr = 0x0400 (inside image 0, unshifted)
+            rom[0x208..0x20c].copy_from_slice(&0x0400u32.to_le_bytes());
+            rom[0x400] = 0x10; // ver
+            rom[0x401] = 7; // hsz
+            rom[0x402] = 9; // esz
+            rom[0x403] = 10; // ecnt
+            rom[0x404] = clocks_hal;
+
+            // BIT 'P'[+0x00] perf_table_ptr = 0x1200 (raw > 0x1000 -> actual 0x1200 + 0x0800 = 0x1a00)
+            rom[0x220..0x224].copy_from_slice(&0x1200u32.to_le_bytes());
+            let p5 = 0x1a00usize;
+            rom[p5] = 0x50; // ver 5.0
+            rom[p5 + 1] = 10; // hsz
+            rom[p5 + 2] = 3; // bsz
+            rom[p5 + 3] = 2; // bcnt (entry 0 = 0xff skipped, entry 1 = 0x0f P0)
+            rom[p5 + 4] = 6; // csz
+            rom[p5 + 5] = 10; // ccnt
+            let stride = 3 + 6 * 10;
+            rom[p5 + 10] = 0xff; // skipped entry
+            let p0 = p5 + 10 + stride;
+            rom[p0] = 0x0f; // P0
+            let mclk_idx: usize = if clocks_hal <= 1 { 3 } else { 2 };
+            // clk[0] = GPC
+            let gpc_off = p0 + 3;
+            rom[gpc_off..gpc_off + 2].copy_from_slice(&p0_gpc_nom.to_le_bytes());
+            let gpc_d1 = (u32::from(p0_gpc_max) << 14) | u32::from(p0_gpc_nom);
+            rom[gpc_off + 2..gpc_off + 6].copy_from_slice(&gpc_d1.to_le_bytes());
+            // clk[mclk_idx] = MCLK
+            let mclk_off = p0 + 3 + mclk_idx * 6;
+            rom[mclk_off..mclk_off + 2].copy_from_slice(&p0_mclk.to_le_bytes());
+            let mclk_d1 = (u32::from(p0_mclk) << 14) | u32::from(p0_mclk);
+            rom[mclk_off + 2..mclk_off + 6].copy_from_slice(&mclk_d1.to_le_bytes());
+
+            // Optional VPSTATE 2.0 at raw 0x1400 -> actual 0x1c00
+            if let (Some(base), Some(cuda)) = (vp_base_gpc, vp_cuda_gpc) {
+                rom[0x220 + 0x38..0x220 + 0x3c].copy_from_slice(&0x1400u32.to_le_bytes());
+                let vp = 0x1c00usize;
+                rom[vp] = 0x20; // ver 2.0
+                rom[vp + 1] = 18; // hsz
+                rom[vp + 2] = 1; // bsz
+                rom[vp + 3] = 10; // ccnt
+                rom[vp + 4] = 4; // csz
+                rom[vp + 5] = 2; // bcnt
+                rom[vp + 6] = 0; // RATED_TDP -> vp[0]
+                rom[vp + 7] = 1; // TURBO_BOOST -> vp[1]
+                rom[vp + 8] = 0; // BOOST -> vp[0]
+                rom[vp + 11] = 1; // CUDA_MAX -> vp[1]
+                let vstride = 1 + 4 * 10;
+                rom[vp + 18] = 15;
+                rom[vp + 18 + 1..vp + 18 + 5].copy_from_slice(&u32::from(base).to_le_bytes());
+                rom[vp + 18 + vstride] = 15;
+                rom[vp + 18 + vstride + 1..vp + 18 + vstride + 5]
+                    .copy_from_slice(&u32::from(cuda).to_le_bytes());
+            }
+            rom
+        };
+
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_p0_clocks(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+
+        // 1. Tesla P40 (GP102, clocksHAL=1 -> GPC2CLK/2, MCLK at clk[3]): 3062/2=1531 MHz, 3615 MHz MCLK.
+        let p40 = build_rom(1, 2606, 3062, 3615, None, None);
+        assert_eq!(
+            read_rom(&p40),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_303_000,
+                boost_gpc_khz: 1_531_000,
+                cuda_max_gpc_khz: 1_531_000,
+                p0_mclk_khz: 3_615_000,
+            })
+        );
+
+        // 2. GTX 1080 Ti (GP102, clocksHAL=1, VPSTATE 2.0): Base 1480 MHz, BOOST 1480 MHz, CUDA_MAX 1607 MHz, P0 MCLK 5505 MHz.
+        let ti = build_rom(1, 2960, 3164, 5505, Some(2960), Some(3214));
+        assert_eq!(
+            read_rom(&ti),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_480_000,
+                boost_gpc_khz: 1_480_000,
+                cuda_max_gpc_khz: 1_607_000,
+                p0_mclk_khz: 5_505_000,
+            })
+        );
+
+        // 3. Tesla V100 (GV100, clocksHAL=3 -> 1x GPCCLK, MCLK at clk[2]): Base 1290 MHz, BOOST 1290 MHz, CUDA_MAX 1530 MHz, MCLK 877 MHz.
+        let v100 = build_rom(3, 555, 1530, 877, Some(1290), Some(1530));
+        assert_eq!(
+            read_rom(&v100),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_290_000,
+                boost_gpc_khz: 1_290_000,
+                cuda_max_gpc_khz: 1_530_000,
+                p0_mclk_khz: 877_000,
+            })
+        );
+
+        // 4. Corrupt BIT header checksum is rejected.
+        let mut bad_cksum = v100;
+        bad_cksum[0x10b] ^= 1;
+        assert_eq!(read_rom(&bad_cksum), None);
+
+        // 5. Maxwell P-state 4.0 (0x40) is rejected even when VPSTATE 2.0 is present.
+        let mut maxwell_p4 = ti;
+        maxwell_p4[0x1a00] = 0x40;
+        assert_eq!(read_rom(&maxwell_p4), None);
+
+        // 6. Empty / un-POSTed PROM safely returns None.
+        assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
     }
 }
