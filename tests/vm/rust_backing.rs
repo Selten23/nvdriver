@@ -19,6 +19,8 @@ mod fifo_bringup;
 mod firmware_pack;
 #[path = "../../src/nvidia/kernel/pascal_devinit.rs"]
 mod pascal_devinit;
+#[path = "../../src/nvidia/kernel/gp100_core_clock.rs"]
+mod gp100_core_clock;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
