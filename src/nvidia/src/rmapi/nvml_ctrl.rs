@@ -164,6 +164,31 @@ fn prom_byte(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> Option<u8> {
     Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
 }
 
+/// The data pointer and size of BIT token `id` with data version `version`, translated past
+/// image 0 by the `_nv060069rm` `PCIR` rule.
+///
+/// [`prom_bit_token`] finds the raw pointer; this wraps it with the rule
+/// [`read_prom_vbios_p0_clocks`] applies ([`prom_expansion_rom_delta`] + [`adjust_prom_ptr`]),
+/// so both readers reach the same bytes by construction rather than by a second implementation
+/// of the translation. A pointer that is zero, unreadable, past the end of the PROM, or whose
+/// token data would run past the PROM window is not returned.
+fn prom_bit_tokens(
+    mut rd32: &mut impl FnMut(u64) -> u32,
+    id: u8,
+    version: u8,
+) -> Option<(u32, u16, u32, u32)> {
+    // The expansion chain is read first, so the byte closure that borrows the reader for the
+    // token walk comes after it and the two borrows never overlap.
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
+    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
+    let (data, size) = prom_bit_token(&mut rd_u8, id, version)?;
+    drop(rd_u8);
+    let data = adjust_prom_ptr(data, image0_end, expansion_delta)?;
+    if u32::from(size) > PROM_BYTES - data {
+        return None;
+    }
+    Some((data, size, image0_end, expansion_delta))
+}
 /// The data pointer and size of BIT token `id` with data version `version`, found by scanning
 /// the first 4 KiB of the image for the BIT header. `None` when absent or unreadable.
 fn prom_bit_token(
@@ -238,21 +263,28 @@ pub const GP100_VIDEO_DOMAIN: u32 = 4;
 
 /// GP100: the P0 maximum of VBIOS clock domain `domain` in kHz, for the domains that count
 /// twice the clock (0, 1, 2 and 4; see [`read_prom_gp100_gpc_max_khz`] for the table).
+///
+/// The `'P'` token data pointer is translated with the same `_nv060069rm` `PCIR` rule that
+/// [`read_prom_vbios_p0_clocks`] applies ([`prom_expansion_rom_delta`] + [`adjust_prom_ptr`]
+/// through [`prom_bit_tokens`]), so a P-state table stored past image 0 is reachable and the
+/// two readers cannot disagree about which bytes are the table. On both of our P100 dumps the
+/// pointer stays inside image 0 (`0xb05a < image0_end 0xf400`), where the translation is the
+/// identity and the answer is unchanged; on the P104 dump the pointer is `0x1d155 >=
+/// image0_end 0xf200` and only the `+0x10800` shift reaches the table, the same shift that
+/// makes upstream #636 read 5005 MHz of MCLK there.
 pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32) -> Option<u32> {
-    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
-    let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
+    // The 'P' token pointer goes through the same `_nv060069rm` translation as the per-board
+    // reader (`prom_bit_tokens`).
+    let (data, size, image0_end, expansion_delta) = prom_bit_tokens(&mut rd32, b'P', 2)?;
     if size < 4 || data == 0 {
         return None;
     }
-    let mut u32_at = |off: u32| -> Option<u32> {
-        let mut b = [0u8; 4];
-        for (i, byte) in b.iter_mut().enumerate() {
-            *byte = rd_u8(off + i as u32)?;
-        }
-        Some(u32::from_le_bytes(b))
-    };
-    let table = u32_at(data)?;
-    if table == 0 || table >= 0x10_0000 {
+    // Both pointers go through the same rule: the `'P'` token data pointer, and the P-state
+    // table pointer the token data holds. On the P104-100 dump the table pointer is 0x1d155,
+    // past image 0 (0xf200), and only the +0x10800 shift reaches the table.
+    let mut u32_at = |off: u32| Some(prom_u32(&mut rd32, off));
+    let table = adjust_prom_ptr(u32_at(data)?, image0_end, expansion_delta)?;
+    if table == 0 {
         return None;
     }
     let head = u32_at(table)?.to_le_bytes();
@@ -3151,5 +3183,201 @@ mod tests {
 
         // 6. Empty / un-POSTed PROM safely returns None.
         assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
+    }
+    /// A compact synthetic PROM with the P104-100 address arithmetic: image 0 is 0x1000 bytes and
+    /// a UEFI image 1 of 0x800 bytes follows it, so every `'C'`/`'P'` pointer that lies past image 0
+    /// is shifted by 0x800 exactly as the real dumps are (`_nv060069rm`). The two parameter sets
+    /// reproduce the two real dumps number for number (see the comment on this builder); a reader
+    /// without the shift reads zeros and returns `None`.
+    fn prom_with_relocated_pstate_table(
+        clocks_hal: u8,
+        gpc_nom: u16,
+        gpc_max: u16,
+        mclk: u16,
+        vp_hsz: u8,
+        vp_ccnt: u8,
+        vp_rated: u8,
+        vp_turbo: u8,
+        vp_boost: u8,
+        vp_cuda: u8,
+        vp_entries: [u16; 4],
+    ) -> [u8; 0x3000] {
+        let mut rom = [0u8; 0x3000];
+        // Image 0: length 0x1000, code type 0x00.
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+        // Image 1 at 0x1000: length 0x0800, code type 0x03 (UEFI), last image.
+        rom[0x1000] = 0x55;
+        rom[0x1001] = 0xaa;
+        rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x1040..0x1044].copy_from_slice(b"PCIR");
+        rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
+        rom[0x1054] = 0x03;
+        rom[0x1055] = 0x80;
+        // BIT header at 0x100 with three tokens.
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[0x108] = 12;
+        rom[0x109] = 6;
+        rom[0x10a] = 3;
+        let cksum = rom[0x100..0x10b]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        rom[0x10b] = 0u8.wrapping_sub(cksum);
+        // 'i' v2, data at 0x2c0.
+        rom[0x10c] = b'i';
+        rom[0x10d] = 2;
+        rom[0x10e..0x110].copy_from_slice(&0x10u16.to_le_bytes());
+        rom[0x110..0x112].copy_from_slice(&0x02c0u16.to_le_bytes());
+        // 'C' v2, data at 0x230; its clocks-table pointer 0x1900 is past image 0 -> 0x2100.
+        rom[0x112] = 0x43;
+        rom[0x113] = 2;
+        rom[0x114..0x116].copy_from_slice(&12u16.to_le_bytes());
+        rom[0x116..0x118].copy_from_slice(&0x0230u16.to_le_bytes());
+        // 'P' v2, data at 0x220; the table pointer it holds (0x1e00) is past image 0 -> 0x2600.
+        rom[0x118] = 0x50;
+        rom[0x119] = 2;
+        rom[0x11a..0x11c].copy_from_slice(&0x6cu16.to_le_bytes());
+        rom[0x11c..0x11e].copy_from_slice(&0x0220u16.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x1900u32.to_le_bytes());
+        // Clock Domains table at its translated address 0x2100: ver 0x10, hsz 7, esz 5, ecnt 4.
+        rom[0x2100] = 0x10;
+        rom[0x2101] = 7;
+        rom[0x2102] = 5;
+        rom[0x2103] = 4;
+        rom[0x2104] = clocks_hal;
+        rom[0x220..0x224].copy_from_slice(&0x1e00u32.to_le_bytes());
+        rom[0x258..0x25c].copy_from_slice(&0x1f00u32.to_le_bytes());
+        // P-state 5.0 at 0x2600 (raw 0x1e00 + 0x800): ver 0x50, phsz 10, bsz 3, bcnt 1, csz 6,
+        // ccnt 10; one P0 record (level 0x0f) whose clock 0 is the GPC and clock 2/3 the MCLK.
+        let p5 = 0x2600usize;
+        rom[p5] = 0x50;
+        rom[p5 + 1] = 10;
+        rom[p5 + 2] = 3;
+        rom[p5 + 3] = 1;
+        rom[p5 + 4] = 6;
+        rom[p5 + 5] = 10;
+        let p0 = p5 + 10;
+        rom[p0] = 0x0f;
+        // Every clock entry carries its nominal in the low 16 bits and its maximum in bits
+        // [29:16]; the reader takes `nominal.max((word >> 14) & 0x3fff)`. The GPC entry and the
+        // MCLK entry are both stated explicitly, so neither number is implied by a neighbour.
+        let mclk_idx = if clocks_hal <= 1 { 3usize } else { 2 };
+        for clock in 0..10usize {
+            let (nominal, maximum) = if clock == mclk_idx {
+                (mclk, mclk)
+            } else {
+                (gpc_nom, gpc_max)
+            };
+            let at = p0 + 3 + 6 * clock;
+            rom[at..at + 2].copy_from_slice(&nominal.to_le_bytes());
+            rom[at + 2..at + 6]
+                .copy_from_slice(&(u32::from(maximum) << 14 | u32::from(nominal)).to_le_bytes());
+        }
+        // Virtual P-state 2.0 at 0x2700 (raw 0x1f00 + 0x800), with the real dumps' field sizes and
+        // semantic indices; entries 0..3 come from `vp_entries`.
+        let vp = 0x2700usize;
+        rom[vp] = 0x20;
+        rom[vp + 1] = vp_hsz;
+        rom[vp + 2] = 1;
+        rom[vp + 3] = vp_ccnt;
+        rom[vp + 4] = 4;
+        rom[vp + 5] = 4;
+        rom[vp + 6] = vp_rated;
+        rom[vp + 7] = vp_turbo;
+        rom[vp + 8] = vp_boost;
+        rom[vp + 11] = vp_cuda;
+        let vstride = 1 + 4 * usize::from(vp_ccnt);
+        for (entry, value) in vp_entries.iter().enumerate() {
+            let at = vp + usize::from(vp_hsz) + entry * vstride;
+            rom[at] = 0x0f;
+            rom[at + 1..at + 5].copy_from_slice(&u32::from(*value).to_le_bytes());
+        }
+        rom
+    }
+
+    /// Task 3: our GP100 reader and the upstream per-board reader must translate the same
+    /// pointers and agree on the numbers the real dumps give. Both tables of the fixture sit past
+    /// image 0 (the P104-100 case): a reader without the `+0x800` shift reads zeros and returns
+    /// `None`, which is what our reader did before this change.
+    ///
+    /// Real dumps (measured with these same readers): P100 base 1_189_500 / cuda_max 1_328_500 /
+    /// MCLK 715_000; P104 base 1_607_000 / MCLK 5_005_000.
+    #[test]
+    fn prom_p0_readers_agree_on_relocated_tables() {
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_p0_clocks(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+        let read_ours = |rom: &[u8]| {
+            read_prom_gp100_gpc_max_khz(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+
+        // GP100 / Tesla P100: 2379 -> base 1189.5 MHz (the /2 GPC2CLK domain), CUDA_MAX 2657 ->
+        // 1328.5 MHz, MCLK 715 MHz.
+        let p100 = prom_with_relocated_pstate_table(
+            1,
+            2379,
+            2657,
+            715,
+            16,
+            10,
+            0,
+            2,
+            1,
+            3,
+            [2379, 2379, 0, 2657],
+        );
+        assert_eq!(
+            read_rom(&p100),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_189_500,
+                boost_gpc_khz: 1_189_500,
+                cuda_max_gpc_khz: 1_328_500,
+                p0_mclk_khz: 715_000,
+            })
+        );
+        assert_eq!(read_ours(&p100), Some(1_328_500));
+
+        // GP104 / P104-100: GPC domain /2, base 1607 MHz (the 3214 of the VPSTATE entries),
+        // MCLK 5005 MHz; CUDA_MAX has no usable entry, so the upstream reader keeps the base.
+        let p104 = prom_with_relocated_pstate_table(
+            2,
+            1139,
+            3822,
+            5005,
+            18,
+            15,
+            0,
+            2,
+            1,
+            0xff,
+            [3214, 3214, 3214, 0],
+        );
+        assert_eq!(
+            read_rom(&p104),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_607_000,
+                boost_gpc_khz: 1_607_000,
+                cuda_max_gpc_khz: 1_607_000,
+                p0_mclk_khz: 5_005_000,
+            })
+        );
+        assert_eq!(read_ours(&p104), Some(1_911_000));
     }
 }
