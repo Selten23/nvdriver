@@ -2359,7 +2359,7 @@ fn nvml_complete_parity_controls() {
         bar2: 0,
         bar2_size: 32 << 20,
     };
-    assert_eq!(fb_info_v2(&bars, 0, &mut fb), status::OK);
+    assert_eq!(fb_info_v2(0x1400_00a1, &bars, 0, &mut fb), status::OK);
     assert_eq!(
         u32::from_le_bytes(fb[8..12].try_into().unwrap()),
         0x1ff_f800
@@ -2380,7 +2380,7 @@ fn nvml_complete_parity_controls() {
         bar2_size: 32 << 20,
     };
     assert_eq!(
-        fb_info_v2_with_usable(&small_bar1, 16u64 << 30, 0, &mut fb16),
+        fb_info_v2_with_usable(0x1400_00a1, &small_bar1, 16u64 << 30, 0, &mut fb16),
         status::OK
     );
     assert_eq!(
@@ -9386,17 +9386,63 @@ fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
     let indexes = [0x0b, 0x19, 0x1b, 0x1a, 0x22, 0x23];
     let mut gv100 = request(&indexes);
     assert_eq!(
-        fb_info_v2_with_usable(&bars, 16u64 << 30, 0, &mut gv100),
+        fb_info_v2_with_usable(0x1400_00a1, &bars, 16u64 << 30, 0, &mut gv100),
         status::OK
     );
     let values = |p: &[u8]| [0, 1, 2, 3, 4, 5].map(|i| word(p, 8 + 8 * i));
     assert_eq!(values(&gv100), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
+    // The override is a fallback: with no probe it still answers the documented 4 MiB / 32,
+    // and the neighbouring indices keep the legacy GV100 shape they answer today.
     let mut p100 = gv100.clone();
-    gp100_fb_info_overrides(&mut p100[4..], indexes.len());
+    gp100_fb_info_overrides(None, &mut p100[4..], indexes.len());
     assert_eq!(values(&p100), [0x1000, 8, 0x40_0000, 0xff, 0x10, 0x20]);
+    // Branch (а): the probe answered 4 MiB / 32 -> the override leaves both untouched.
+    let probed = FbGeometry {
+        l2_cache_bytes: 0x40_0000,
+        lts_count: 0x20,
+        ..FbGeometry::gv100_default()
+    };
+    let mut measured = gv100.clone();
+    gp100_fb_info_overrides(Some(probed), &mut measured[4..], indexes.len());
+    assert_eq!(values(&measured), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
+    // Branch (б): the probe ran but answered zero L2/LTS -> the override fills both in.
+    let mut empty = gv100.clone();
+    for i in 0..indexes.len() {
+        if matches!(word(&empty, 4 + 8 * i), 0x1b | 0x23) {
+            empty[8 + 8 * i..12 + 8 * i].copy_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    let zero_probe = FbGeometry {
+        l2_cache_bytes: 0,
+        lts_count: 0,
+        ..FbGeometry::gv100_default()
+    };
+    gp100_fb_info_overrides(Some(zero_probe), &mut empty[4..], indexes.len());
+    assert_eq!(values(&empty), [0x1000, 8, 0x40_0000, 0xff, 0x10, 0x20]);
+    // A probe that answered a different positive L2 keeps it: the constant does not overrule it.
+    let other = FbGeometry {
+        l2_cache_bytes: 3_145_728,
+        lts_count: 48,
+        ..FbGeometry::gv100_default()
+    };
+    let mut other_measured = gv100.clone();
+    for i in 0..indexes.len() {
+        match word(&other_measured, 4 + 8 * i) {
+            0x1b => {
+                other_measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&3_145_728u32.to_le_bytes())
+            }
+            0x23 => other_measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&48u32.to_le_bytes()),
+            _ => {}
+        }
+    }
+    gp100_fb_info_overrides(Some(other), &mut other_measured[4..], indexes.len());
+    assert_eq!(
+        values(&other_measured),
+        [0x1000, 8, 3_145_728, 0xff, 0x10, 48]
+    );
     // A count past the end of the list stops at the list's end.
     let mut short = request(&[0x1b]);
-    gp100_fb_info_overrides(&mut short[4..12], 5);
+    gp100_fb_info_overrides(None, &mut short[4..12], 5);
     assert_eq!(word(&short, 8), 0x40_0000);
 }
 

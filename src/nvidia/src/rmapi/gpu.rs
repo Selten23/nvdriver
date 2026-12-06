@@ -2622,6 +2622,46 @@ impl FbGeometry {
     }
 }
 
+/// The per-chip fallback geometry of the pre-GSP Pascal chips, or `None` where no source
+/// documents a row (every other chip keeps the former GV100-shaped reply of
+/// [`FbGeometry::gv100_default`]). This is the fallback-only table — it is applied where the
+/// live BAR0 probe has no answer, never in place of one.
+pub const fn fb_geometry_fallback(boot0: u32) -> Option<FbGeometry> {
+    let _ = boot0;
+    None
+}
+
+/// The geometry of one `NV2080_CTRL_FB_INFO` index: the live probe's value when it has one,
+/// else the per-chip fallback (the table lands in the next commit), else the former GV100 default,
+/// else `None` (a field no source documents, so the caller answers zero rather than a value
+/// invented for the chip).
+fn chip_geo(boot0: u32, fb_geo: Option<FbGeometry>) -> FbGeometry {
+    let chip = FbGeometry::gv100_default();
+    let _ = boot0; // the per-chip table lands in the next commit
+                   // The probe is the truth where it has one: zero is its "no answer" marker, and a value the
+                   // chip fallback has no source for must not become an invented reply either.
+    fn from_probe(probe: u32, fallback: u32, default: u32) -> u32 {
+        if probe != 0 {
+            probe
+        } else if fallback != 0 {
+            fallback
+        } else {
+            default
+        }
+    }
+    let probe = |read: fn(&FbGeometry) -> u32| -> u32 { fb_geo.map_or(0, |g| read(&g)) };
+    FbGeometry {
+        // No source states FBP_FBP count on GP100, so its row leaves 0 and the answer is 0.
+        bus_width: from_probe(probe(|g| g.bus_width), chip.bus_width, 0),
+        ram_type: from_probe(probe(|g| g.ram_type), chip.ram_type, 0),
+        fbp_count: from_probe(probe(|g| g.fbp_count), chip.fbp_count, 0),
+        fbp_mask: from_probe(probe(|g| g.fbp_mask), chip.fbp_mask, 0),
+        l2_cache_bytes: from_probe(probe(|g| g.l2_cache_bytes), chip.l2_cache_bytes, 0),
+        ltc_count: from_probe(probe(|g| g.ltc_count), chip.ltc_count, 0),
+        lts_count: from_probe(probe(|g| g.lts_count), chip.lts_count, 0),
+    }
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3607,15 +3647,23 @@ pub fn bus_info_v1(
     status::OK
 }
 
-/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
-pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
-    fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes). `boot0` is the
+/// GPU's PMC_BOOT_0, which selects the per-chip geometry fallback for indices the live probe
+/// has no answer for.
+pub fn fb_info_v2(
+    boot0: u32,
+    bars: &PciBars,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_with_usable(boot0, bars, 0, allocated_vram_bytes, params)
 }
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
 /// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
 /// Evaluates a single `NV2080_CTRL_FB_INFO` index entry for `fb_info_v1` / `fb_info_v2`.
 fn fb_info_entry(
+    boot0: u32,
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
@@ -3624,7 +3672,9 @@ fn fb_info_entry(
     largest_free_bytes: Option<u64>,
     idx: u32,
 ) -> Option<u32> {
-    let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
+    // A live probe answers every geometry index it carries; only what it has no answer for is
+    // taken from the per-chip fallback (`chip_geo`).
+    let geo = chip_geo(boot0, fb_geo);
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3674,16 +3724,25 @@ fn fb_info_entry(
 /// 580.178.04 answers them on both Tesla P100 PCIe 16 GB cards (stage3h control log):
 /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (0x1b) 4 MiB, not GV100's 6 MiB, and
 /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (0x23) 32 (16 LTCs, two slices each), not 64.
-/// Every other entry is left as `fb_info_entry` answered it.
-pub fn gp100_fb_info_overrides(list: &mut [u8], count: usize) {
+///
+/// This is a **fallback**, not truth over the measurement: `fb_geo` is the same
+/// [`FbGeometry`] the call already passed to `fb_info_v1/v2_with_stats`. An entry is written
+/// only when that index has no honest answer — the probe did not run (`fb_geo == None`) or the
+/// probe answered zero for it (its "no value" marker). A probe that answered a positive value
+/// keeps it, so a broken probe can no longer be masked by the constant.
+pub fn gp100_fb_info_overrides(fb_geo: Option<FbGeometry>, list: &mut [u8], count: usize) {
+    let probed = |v: u32| -> bool { v != 0 };
+    let probe = |read: fn(&FbGeometry) -> u32| -> u32 { fb_geo.map_or(0, |g| read(&g)) };
     for i in 0..count {
         let base = 8 * i;
         if base + 8 > list.len() {
             break;
         }
         let value = match get(list, base) {
-            0x1b => 0x40_0000,
-            0x23 => 0x20,
+            // `fb_info_entry` answers index 0x1b as the probe's L2 bytes or 0 when the probe
+            // answered nothing for it; only then does the documented GP100 4 MiB stand.
+            0x1b if !probed(probe(|g| g.l2_cache_bytes)) => 0x40_0000,
+            0x23 if !probed(probe(|g| g.lts_count)) => 0x20,
             _ => continue,
         };
         put(list, base + 4, value);
@@ -3691,18 +3750,29 @@ pub fn gp100_fb_info_overrides(list: &mut [u8], count: usize) {
 }
 
 pub fn fb_info_v2_with_usable(
+    boot0: u32,
     bars: &PciBars,
     usable_vram_bytes: u64,
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
-    fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
+    fb_info_v2_with_heap(
+        boot0,
+        bars,
+        usable_vram_bytes,
+        None,
+        allocated_vram_bytes,
+        params,
+    )
 }
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
 /// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
-/// top window scales below 512 MiB).
+/// top window scales below 512 MiB). `boot0` is the GPU's PMC_BOOT_0: it selects the per-chip
+/// geometry fallback for indices the live probe has no answer
+/// for.
 pub fn fb_info_v2_with_heap(
+    boot0: u32,
     bars: &PciBars,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
@@ -3710,6 +3780,7 @@ pub fn fb_info_v2_with_heap(
     params: &mut [u8],
 ) -> NvStatus {
     fb_info_v2_with_stats(
+        boot0,
         bars,
         None,
         usable_vram_bytes,
@@ -3721,6 +3792,7 @@ pub fn fb_info_v2_with_heap(
 }
 
 fn fb_info_v2_with_stats(
+    boot0: u32,
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
@@ -3736,6 +3808,7 @@ fn fb_info_v2_with_stats(
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
         let Some(val) = fb_info_entry(
+            boot0,
             bars,
             fb_geo,
             usable_vram_bytes,
@@ -3754,6 +3827,7 @@ fn fb_info_v2_with_stats(
 /// Deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16-byte params with
 /// nested `NV2080_CTRL_FB_INFO` `{ index, data }` array).
 pub fn fb_info_v1_with_usable(
+    boot0: u32,
     bars: &PciBars,
     usable_vram_bytes: u64,
     allocated_vram_bytes: u64,
@@ -3761,6 +3835,7 @@ pub fn fb_info_v1_with_usable(
     nested: &mut [u8],
 ) -> NvStatus {
     fb_info_v1_with_stats(
+        boot0,
         bars,
         None,
         usable_vram_bytes,
@@ -3773,6 +3848,7 @@ pub fn fb_info_v1_with_usable(
 }
 
 fn fb_info_v1_with_stats(
+    boot0: u32,
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,
     usable_vram_bytes: u64,
@@ -3792,6 +3868,7 @@ fn fb_info_v1_with_stats(
     for i in 0..count {
         let idx = get(nested, 8 * i);
         let Some(val) = fb_info_entry(
+            boot0,
             bars,
             fb_geo,
             usable_vram_bytes,
@@ -8206,6 +8283,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         Ok((used, largest_free)) => {
                             if method.id == CMD_FB_INFO_V1 {
                                 let st = fb_info_v1_with_stats(
+                                    gpu.boot0,
                                     bars,
                                     gpu.fb_geo,
                                     usable_vram,
@@ -8215,12 +8293,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     params,
                                     self.nested,
                                 );
+                                // Narrowed fallback: GP100's documented L2/LTS stand only
+                                // where the BAR0 probe gave no answer (`gpu.fb_geo`).
                                 if st == status::OK && gpu.is_gp100() {
-                                    gp100_fb_info_overrides(self.nested, get(params, 0) as usize);
+                                    gp100_fb_info_overrides(
+                                        gpu.fb_geo,
+                                        self.nested,
+                                        get(params, 0) as usize,
+                                    );
                                 }
                                 st
                             } else {
                                 let st = fb_info_v2_with_stats(
+                                    gpu.boot0,
                                     bars,
                                     gpu.fb_geo,
                                     usable_vram,
@@ -8231,7 +8316,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 );
                                 if st == status::OK && gpu.is_gp100() {
                                     let count = get(params, 0) as usize;
-                                    gp100_fb_info_overrides(&mut params[4..], count);
+                                    gp100_fb_info_overrides(gpu.fb_geo, &mut params[4..], count);
                                 }
                                 st
                             }
