@@ -2607,9 +2607,21 @@ impl FbGeometry {
         .nv2080_ram_type()
     }
 
-    /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
-    /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`)
-    /// or zero (e.g. before cold-POST Devinit completes).
+    /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`],
+    /// one index at a time: every register that was read contributes its own decoded value, and
+    /// only an index whose register gave no answer is filled by the per-chip fallback in
+    /// [`fb_info_entry`] (through [`chip_geo`]).
+    ///
+    /// The one optional word is `NV_PFB_FBPA_FBIO_BROADCAST` (`0x9a0590`, the FBPA DDR-mode
+    /// broadcast). A zero or PRI-error read there, the state before cold-POST Devinit populates
+    /// the FBPA block, observed live as `0x9a0590 = 0` next to a readable
+    /// `0x22438`/`0x2243c`/`0x12006c`/`0x14058c` (`cp-stock-geo*/stock-probe.json`: `geometry`
+    /// reports `"error": "ddr mode 0"` while `geometry_words[0..6]` are the live 8 FBP / 16 FBPA
+    /// / 16 LTC words), leaves `ram_type` at `0` and lets the chip fallback answer index `0xd`,
+    /// instead of discarding the bus width, FBP, LTC and L2 that the same read did answer. The
+    /// FBP/FBPA counts, the FBP and FBIO fuse words, the half-FBPA word and the LTC count stay
+    /// required: their PRI errors still return `None`
+    /// (`fb_geometry_rejects_unposted_bad_pri_reads`).
     pub fn from_registers(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<Self> {
         let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
@@ -2649,16 +2661,18 @@ impl FbGeometry {
         } else {
             words[9]
         };
-        if !valid(fbio_bc) {
-            return None;
-        }
+        // The FBPA DDR-mode word is answered per index: a dead or zero reading leaves
+        // `ram_type` at 0 ("no answer") for `chip_geo` to fill from the chip fallback, and the
+        // bus width is then taken with the subpartition width of that same fallback type, so
+        // the multiplier never has to guess (`_nv044799rm` / `_nv044800rm`: HBM1 (0xe) /
+        // HBM2 (0xf) = 128 bits per subpartition; GDDR5 / GDDR5X / SDDR3 / etc. = 32).
         let ram_type = Self::ram_type_of(boot0, fbio_bc);
-        if ram_type == 0 {
-            return None;
-        }
-        // `_nv044799rm` / `_nv044800rm`: HBM1 (0xe) / HBM2 (0xf) = 128 bits per subpartition;
-        // GDDR5 / GDDR5X / SDDR3 / etc. = 32 bits per subpartition.
-        let bus_width = if ram_type == 0x0e || ram_type == 0x0f {
+        let width_type = if ram_type != 0 {
+            ram_type
+        } else {
+            chip_geo(boot0, None).ram_type
+        };
+        let bus_width = if width_type == 0x0e || width_type == 0x0f {
             active_subpartitions.saturating_mul(128)
         } else {
             active_subpartitions.saturating_mul(32)
@@ -3892,7 +3906,7 @@ pub fn fb_info_v2_with_heap(
     )
 }
 
-fn fb_info_v2_with_stats(
+pub(crate) fn fb_info_v2_with_stats(
     boot0: u32,
     bars: &PciBars,
     fb_geo: Option<FbGeometry>,

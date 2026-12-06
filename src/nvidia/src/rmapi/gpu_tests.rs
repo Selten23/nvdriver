@@ -9685,6 +9685,96 @@ fn fb_geometry_gp100_ddr_mode_b_is_hbm2_and_unknown_nibbles_stay_unknown() {
     );
 }
 
+/// Task 2: one dead FBPA DDR-mode platform must not throw away the geometry the same read did
+/// answer. With `0x9a0590 = 0` the bus width, L2, LTC and LTS still come from the probe and only
+/// `RAM_TYPE` (index `0x0d`) comes from the chip fallback; with every register zero the whole
+/// reply is the chip fallback, as before.
+#[test]
+fn fb_geometry_zero_ddr_mode_keeps_the_readable_platforms() {
+    // GP100 as the live cards read it, except that 0x9a0590 is still zero (before cold-POST
+    // Devinit): 8 FBPs, 16 FBPAs, 16 LTCs, 2 slices x 128 KiB.
+    let words: [u32; 11] = [
+        8,
+        0x10,
+        0,
+        0,
+        0,
+        0x10,
+        4 << 28,
+        (2 << 16) | 128,
+        0,
+        0,
+        0xbadf_0000,
+    ];
+    let probe = FbGeometry::from_registers(0x1300_00a1, &words)
+        .expect("a zero DDR-mode word must not drop the probe");
+    assert_eq!(
+        probe.bus_width, 4096,
+        "the FBP/FBPA/half-FBPA words answered"
+    );
+    assert_eq!(probe.ltc_count, 16);
+    assert_eq!(probe.lts_count, 32);
+    assert_eq!(probe.l2_cache_bytes, 4 << 20);
+    assert_eq!(probe.ram_type, 0, "the dead word has no RAM type");
+
+    let bars = PciBars {
+        bar0: 0xa900_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x3800_0000_0000,
+        bar1_size: 0x4_0000_0000,
+        bar2: 0x3840_0000_0000,
+        bar2_size: 0x200_0000,
+    };
+    let indexes: [u32; 6] = [0x0b, 0x0d, 0x1b, 0x22, 0x23, 0x19];
+    let mut params = std::vec![0u8; 1028];
+    params[0..4].copy_from_slice(&(indexes.len() as u32).to_le_bytes());
+    for (k, idx) in indexes.iter().enumerate() {
+        params[4 + 8 * k..8 + 8 * k].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        fb_info_v2_with_stats(
+            0x1300_00a1,
+            &bars,
+            Some(probe),
+            16u64 << 30,
+            None,
+            0,
+            None,
+            &mut params,
+        ),
+        status::OK
+    );
+    let answered = |k: usize| word(&params, 8 + 8 * k);
+    assert_eq!(answered(0), 4096, "bus width from the probe");
+    assert_eq!(
+        answered(1),
+        0x0f,
+        "RAM_TYPE from the documented GP100 fallback"
+    );
+    assert_eq!(answered(2), 4 << 20, "L2 from the probe");
+    assert_eq!(answered(3), 16, "LTC from the probe");
+    assert_eq!(answered(4), 32, "LTS from the probe");
+
+    // Every register zero: the former whole-reply fallback is unchanged.
+    let zero = [0u32; 11];
+    assert!(FbGeometry::from_registers(0x1300_00a1, &zero).is_none());
+    let mut params = std::vec![0u8; 1028];
+    params[0..4].copy_from_slice(&(indexes.len() as u32).to_le_bytes());
+    for (k, idx) in indexes.iter().enumerate() {
+        params[4 + 8 * k..8 + 8 * k].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        fb_info_v2_with_usable(0x1300_00a1, &bars, 16u64 << 30, 0, &mut params),
+        status::OK
+    );
+    let answered = |k: usize| word(&params, 8 + 8 * k);
+    assert_eq!(answered(0), 4096);
+    assert_eq!(answered(1), 0x0f);
+    assert_eq!(answered(2), 4 << 20);
+    assert_eq!(answered(3), 16);
+    assert_eq!(answered(4), 32);
+}
+
 /// NVIDIA's 580.178.04 GR caps table on both Tesla P100s (0x20801227, stage3h control
 /// log); GV100 keeps its table.
 #[test]
