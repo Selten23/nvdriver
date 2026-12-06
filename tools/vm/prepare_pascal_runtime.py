@@ -41,7 +41,7 @@ def card_list(value):
     return cards
 
 
-def qemu_plan(out, qemu, cards, host_bdfs, llama_dir):
+def qemu_plan(out, qemu, cards, host_bdfs, llama_dir, guest_options=()):
     """One `pcie-root-port` per card, each port on its own bridge.
 
     `slot`/`chassis` are the hotplug slot numbers QEMU reports, not the guest PCI
@@ -75,15 +75,18 @@ def qemu_plan(out, qemu, cards, host_bdfs, llama_dir):
         # with Err(-19). Staging it here is what makes a generated plan runnable as written.
         options.append("pascal_gp100_cold_post=1")
     options.append(f"pascal_card_devices={fmt_cards((card, CARDS[card]) for card in cards)}")
+    options += list(guest_options)
     args[-1] += " " + " ".join(options)
     return args
 
 
-def launcher(args, out, cards, expected, host_bdfs):
+def launcher(args, out, cards, expected, host_bdfs, guest_timeout=160):
     """A shell stub that re-checks the passthrough before QEMU is started.
 
     Every staged card is checked, not just the first: a plan with two cards must
-    refuse to start when either one has left vfio-pci.
+    refuse to start when either one has left vfio-pci. `guest_timeout` bounds the whole
+    guest; a plan that asks the guest for extra stages has to widen it, because the
+    timeout kills a slow run and a hang the same way.
     """
     lines = ["#!/bin/sh", "set -eu"]
     for card, bdf in zip(cards, host_bdfs):
@@ -105,7 +108,7 @@ def launcher(args, out, cards, expected, host_bdfs):
               ",".join(cards), expected, "--verify-serial", serial]
     lines += [
         f"mkdir {shlex.quote(str(out / 'started'))}",
-        f"rc=0; if timeout -k 5s 160s {shlex.join(args)} > {shlex.quote(serial)} 2>&1;"
+        f"rc=0; if timeout -k 5s {int(guest_timeout)}s {shlex.join(args)} > {shlex.quote(serial)} 2>&1;"
         " then rc=0; else rc=$?; fi",
         f'printf "%s\\n" "$rc" > {shlex.quote(str(out / "qemu-exit-code"))}',
         shlex.join(verify),
@@ -195,6 +198,23 @@ def prepare(args):
         if vermagic.split()[0] != os.uname().release:
             raise SystemExit("refused: module and guest kernel release differ")
         args.out.mkdir(parents=True)
+        # Extra guest stages are opt-in and reach the guest on its kernel command line,
+        # the same way the card list and the cold-POST flag already do.
+        guest_options = []
+        # Both Pascal cards here are still on their boot clocks (dcr000's clock plan is not
+        # ported), and the model budget catches a hang rather than measuring throughput, so
+        # it is raised explicitly instead of being edited into the plan afterwards.
+        guest_options.append(f"pascal_model_timeout={args.model_timeout}")
+        guest_options.append(f"pascal_smoke_timeout={args.smoke_timeout}")
+        guest_options.append(f"pascal_clock_timeout={args.clock_timeout}")
+        if args.perf_stage:
+            guest_options += ["pascal_perf_stage=1", f"pascal_perf_tokens={args.perf_tokens}"]
+        if args.module_params:
+            guest_options.append(f"pascal_module_params={args.module_params}")
+        if args.unload_check:
+            guest_options.append("pascal_unload_check=1")
+        if args.reload_check:
+            guest_options.append("pascal_reload_check=1")
         guest_cmd = shlex.join([
             "/usr/bin/python3", "-E", "-B", "/bin/pascal_runtime_guest.py",
             ",".join(cards), args.expected_sha256,
@@ -214,12 +234,15 @@ def prepare(args):
                 "kmods/nvidia_rs.ko": snapshot,
                 **{f"kmods/nvidia-rs/580.178.04/{FIRMWARE[card]}": snapshots[card]
                    for card in cards},
+                **({"bin/clock_probe.py": args.clock_probe} if args.clock_probe else {}),
             },
             kernel_image=args.out / "vmlinuz",
         )
     launch = args.out / "launch.sh"
-    launch.write_text(launcher(qemu_plan(args.out, args.qemu, cards, host_bdfs, args.llama_dir),
-                               args.out, cards, args.expected_sha256, host_bdfs))
+    launch.write_text(launcher(qemu_plan(args.out, args.qemu, cards, host_bdfs, args.llama_dir,
+                                         guest_options),
+                               args.out, cards, args.expected_sha256, host_bdfs,
+                               args.guest_timeout))
     subprocess.run(["sh", "-n", args.out / "root/init"], check=True)
     subprocess.run(["sh", "-n", launch], check=True)
     print(f"Prepared only. Serial log: {args.out / 'serial.log'}")
@@ -232,8 +255,29 @@ def main():
     parser.add_argument("--expected-sha256", type=parse_sha256, required=True)
     parser.add_argument("--host-bdf", action="append",
                         help="host PCI BDF; repeat once per card, omit for a TCG plan")
+    parser.add_argument("--perf-stage", action="store_true",
+                        help="additionally time a longer decode of the same model/cards")
+    parser.add_argument("--perf-tokens", type=int, default=64,
+                        help="decode window of the timed stage (default 64)")
+    parser.add_argument("--unload-check", action="store_true",
+                        help="after the run, unbind the cards and rmmod in the guest")
+    parser.add_argument("--reload-check", action="store_true",
+                        help="with --unload-check, load the module again and re-run the smoke")
+    parser.add_argument("--guest-timeout", type=int, default=160,
+                        help="seconds the whole guest may run (default 160)")
+    parser.add_argument("--clock-timeout", type=int, default=120,
+                        help="seconds the clock/probe stage may run (default 120)")
+    parser.add_argument("--smoke-timeout", type=int, default=125,
+                        help="seconds the whole inner smoke may run (default 125); the "
+                             "clock probe adds a bring-up and two allocations per card")
+    parser.add_argument("--module-params", default="",
+                        help="comma-separated extra module parameters for the guest insmod")
+    parser.add_argument("--model-timeout", type=int, default=150,
+                        help="guest budget for the model stage (default 150)")
     for option in ("out", "qemu", "module", "firmware", "cuda-smoke", "model", "llama-dir"):
         parser.add_argument("--" + option, type=lambda s: Path(s).absolute(), required=True)
+    parser.add_argument("--clock-probe", type=lambda s: Path(s).absolute(),
+                        help="optional guest clock/bandwidth probe staged as bin/clock_probe.py")
     args = parser.parse_args()
     for bdf in args.host_bdf or []:
         if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]", bdf):

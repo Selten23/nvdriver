@@ -61,6 +61,43 @@ class SmokeTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(smoke.Refused):
                 smoke.check_model(*case)
 
+    def test_perf_stage_widens_only_the_generation_window(self):
+        standard = smoke.model_command("llama-completion", "test.gguf")
+        wide = smoke.perf_command("llama-completion", "test.gguf", 1, 64)
+        self.assertEqual(wide[wide.index("-n") + 1], "64")
+        self.assertEqual(wide[wide.index("-c") + 1], "128")
+        for index, flag in enumerate(standard):
+            if flag in ("-n", "-c") or standard[index - 1] in ("-n", "-c"):
+                continue
+            self.assertEqual(wide[index], flag)
+        self.assertIn("--device", wide)
+
+    def test_perf_summary_reads_llama_own_timers(self):
+        log = (
+            "common_perf_print:        load time =    1315,63 ms\n"
+            "common_perf_print: prompt eval time =    1308,95 ms /     5 tokens "
+            "(  261,79 ms per token,     3,82 tokens per second)\n"
+            "common_perf_print:        eval time =     216,93 ms /     7 runs   "
+            "(   30,99 ms per token,    32,27 tokens per second)\n"
+            "common_perf_print:       total time =    1541,01 ms /    12 tokens\n"
+        )
+        summary = smoke.perf_summary(log)
+        self.assertEqual(summary["load_ms"], 1315.63)
+        self.assertEqual(summary["prompt_tokens"], 5)
+        self.assertEqual(summary["decode_runs"], 7)
+        self.assertEqual(summary["decode_tok_s"], 32.268)
+        self.assertEqual(summary["prompt_tok_s"], 3.82)
+
+    def test_perf_summary_reports_absent_stages_as_absent(self):
+        summary = smoke.perf_summary("common_perf_print:        eval time = 100,00 ms / 7 runs\n")
+        self.assertIsNone(summary["prompt_tok_s"])
+        self.assertIsNone(summary["load_ms"])
+        self.assertEqual(summary["decode_tok_s"], 70.0)
+        # A zero-millisecond timer has no rate, and must not become a division error or
+        # an invented number.
+        self.assertIsNone(smoke.perf_summary(
+            "common_perf_print: eval time = 0,00 ms / 7 runs\n")["decode_tok_s"])
+
     def test_cuda_requires_cleanup_and_verified_copy(self):
         events = [{"call": name, "status": 0} for name in smoke.CUDA_CALLS]
         as_json = lambda: "\n".join(map(json.dumps, events))

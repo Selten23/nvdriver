@@ -14,19 +14,25 @@ this whole chain against a fixture tree.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
+import sys
 
 from pascal_runtime_smoke import (
     CARDS, EXPECTED_COMPLETION, GUEST_MARKER, Refused, check_cuda, check_model,
-    cmdline_device_ids, discover_guest_cards, staged_cards,
+    cmdline_device_ids, cmdline_value, discover_guest_cards, staged_cards,
 )
 
 
 PREFIX = "PASCAL_RUNTIME_RESULT "
 MODULE = Path("/kmods/nvidia_rs.ko")
+MODULE_NAME = "nvidia_rs"
+PROC_MODULES = Path("/proc/modules")
+DRIVER_SYSFS = Path("/sys/bus/pci/drivers") / MODULE_NAME
 RESULT = Path("/tmp/pascal-smoke")
 NAMESPACE = "/bin/rmapi_namespace_launcher.py"
 PYTHON = "/usr/bin/python3"
@@ -34,6 +40,7 @@ CMDLINE = Path("/proc/cmdline")
 SYSFS = Path("/sys/bus/pci/devices")
 DEV = Path("/dev")
 LLAMA = Path("/llama/llama-completion")
+CLOCK_PROBE = Path("/bin/clock_probe.py")
 BDF_RE = re.compile(r"\A[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\Z")
 
 
@@ -96,6 +103,8 @@ def command(cards, bdfs):
              PYTHON, "-I", "-B", "/bin/pascal_runtime_smoke.py", "run", *cards,
              "--llama", "/llama/llama-completion", "--model", "/payload/model.gguf",
              "--cuda-smoke", "/bin/cuda-smoke.py", "--output", str(RESULT)]
+    if CLOCK_PROBE.is_file():
+        argv += ["--clock-probe", str(CLOCK_PROBE)]
     return argv
 
 
@@ -120,15 +129,47 @@ def run_guest(cards, sha256):
               "runtime_engines=1", "driver_version=580.178.04"]
     if "gp100" in cards and "pascal_gp100_cold_post=1" in cmdline:
         params.append("gp100_cold_post=1")
+    # Extra module parameters are opt-in and reach the guest on its kernel command line,
+    # like the card list and the cold-POST flag, so one module build can be measured
+    # both with and without the feature under test.
+    for extra in cmdline_value("pascal_module_params", "").split(","):
+        if extra:
+            params.append(extra)
     subprocess.run(params, check=True, timeout=15)
     require_nodes(cards)
-    process = subprocess.run(command(cards, bdfs), capture_output=True, text=True, timeout=125)
+    try:
+        smoke_budget = int(cmdline_value("pascal_smoke_timeout", "125"))
+    except ValueError:
+        smoke_budget = 125
+    process = subprocess.run(command(cards, bdfs), capture_output=True, text=True,
+                              timeout=smoke_budget)
     if process.returncode:
         # Keep the terminal result short even when a subprocess supplies a large log.
         raise Refused(f"namespace smoke rc={process.returncode}: {process.stdout[-600:].strip()}")
-    report = json.loads(process.stdout)
+    try:
+        report = json.loads(process.stdout)
+    except ValueError as error:
+        # The inner stage must leave stdout to its single JSON record; anything else means
+        # the record is not there and a bare parse error would say nothing about why.
+        raise Refused(
+            f"namespace smoke produced no JSON record ({error}); "
+            f"stdout={process.stdout[:400]!r} stderr={process.stderr[-400:]!r}") from error
     if report.get("passed") is not True:
         raise Refused("missing positive smoke result")
+    # The inner stage's stderr is otherwise thrown away here, and that is where the timed
+    # stage writes its marker. Echoing it keeps the raw serial log readable on its own; the
+    # record below carries the same numbers under "perf".
+    for line in process.stderr.splitlines():
+        if line.startswith("PASCAL_PARITY_PERF ") or line.startswith("PASCAL_PARITY_CLOCK "):
+            print(line, file=sys.stderr, flush=True)
+    # A probe that dies before its single marker line still leaves its per-stage
+    # records in the inner stage log file, so echo those as well: a crash inside the
+    # probe stays diagnosable from the serial log alone.
+    clock_log = RESULT / "clock.log"
+    if clock_log.is_file():
+        for line in clock_log.read_text(errors="replace").splitlines():
+            if line.startswith("PD_STAGE ") or line.startswith("PD "):
+                print(line, file=sys.stderr, flush=True)
     cuda = (RESULT / "cuda.out").read_text()
     check_cuda(0, cuda)
     model = json.loads((RESULT / "model-command.json").read_text())
@@ -168,8 +209,174 @@ def run_guest(cards, sha256):
         "cuda_calls": [json.loads(line) for line in cuda.splitlines()],
         "cuda_ordinals": report.get("cuda_ordinals"),
         "cuda_visible_devices": report.get("cuda_visible_devices"),
-        "completion": output.rstrip("\r\n"), "card_devices": card_devices, **evidence,
+        "completion": output.rstrip("\r\n"), "card_devices": card_devices,
+        "perf": report.get("perf"), "clock": report.get("clock"), **evidence,
     }
+
+
+def module_use_count(name=MODULE_NAME):
+    """The module's use count from /proc/modules, or None when it is not loaded.
+
+    /proc/modules is read instead of /sys/module/<name>/refcnt because this guest
+    bind-mounts a staging directory over /sys/module, which hides the real attributes.
+    """
+    try:
+        lines = PROC_MODULES.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if fields and fields[0] == name:
+            try:
+                return int(fields[2])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def device_nodes(pattern="nvidia-rs-*"):
+    """Every node the module publishes, with its device number and inode.
+
+    The guest bind-mounts some of these over /dev/nvidia*, so a name that is still there
+    after `rmmod` is reported with the inode it points at: a stale mount point and a live
+    device node are told apart by major:minor and inode, not by name.
+    """
+    found = {}
+    for path in sorted(DEV.glob(pattern)):
+        try:
+            info = path.stat()
+        except OSError as error:
+            found[path.name] = f"stat failed: {error.__class__.__name__}"
+            continue
+        found[path.name] = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)} ino={info.st_ino}"
+    return found
+
+
+def _rmmod_once(timeout):
+    """`rmmod nvidia_rs` once, with the kernel's own verdict: (rc, stderr)."""
+    try:
+        done = subprocess.run(["/bin/rmmod", MODULE_NAME], capture_output=True,
+                              text=True, timeout=timeout)
+        return done.returncode, done.stderr.strip()[-300:]
+    except subprocess.SubprocessError as error:
+        return None, f"{error.__class__.__name__}: {str(error)[:200]}"
+
+
+def unload_driver(cards):
+    """Unbind every staged card and remove the module, reporting every step.
+
+    Nothing here raises: the point of the exercise is the report, so a refused `rmmod`, a
+    failed unbind or a node that survives is recorded and handed back. `rmmod` is tried
+    while the cards are still bound first, because that refusal is the evidence that the
+    unbind below is what actually released the module.
+    """
+    bdfs = discovered_bdfs(cards)
+    report = {
+        "rmmod_available": Path("/bin/rmmod").exists(),
+        "module_use_count_before": module_use_count(),
+        "nodes_before": device_nodes(),
+        "rmmod_while_bound_rc": None,
+        "rmmod_while_bound_stderr": "",
+        "unbind": [],
+        "module_use_count_after_unbind": None,
+        "rmmod_rc": None,
+        "rmmod_stderr": "",
+        "module_use_count_after": None,
+        "nodes_after": None,
+        "nvidia_nodes_after": None,
+    }
+    if not report["rmmod_available"]:
+        return report
+    (report["rmmod_while_bound_rc"],
+     report["rmmod_while_bound_stderr"]) = _rmmod_once(60)
+    for card, bdf in bdfs:
+        entry = {"card": card, "bdf": bdf, "rc": None, "error": ""}
+        try:
+            with (DRIVER_SYSFS / "unbind").open("w") as stream:
+                stream.write(bdf + "\n")
+            entry["rc"] = 0
+        except OSError as error:
+            entry["error"] = str(error)[:200]
+        report["unbind"].append(entry)
+    report["module_use_count_after_unbind"] = module_use_count()
+    report["rmmod_rc"], report["rmmod_stderr"] = _rmmod_once(120)
+    report["module_use_count_after"] = module_use_count()
+    report["nodes_after"] = device_nodes()
+    report["nvidia_nodes_after"] = sorted(path.name for path in DEV.glob("nvidia*"))
+    return report
+
+
+def clear_result_dir():
+    """Move the first run's result directory aside before a second load.
+
+    The inner stage refuses to reuse its own result directory (`mkdir` on an existing
+    path), which is a safeguard against mixing two runs. The first run's evidence has
+    already been read into the record by then, and the guest's /tmp is discarded at
+    poweroff anyway, so it is moved rather than deleted.
+    """
+    if not RESULT.exists():
+        return
+    keep = RESULT.with_name(RESULT.name + "-first")
+    if keep.exists():
+        shutil.rmtree(keep, ignore_errors=True)
+    RESULT.rename(keep)
+
+
+def reload_driver(cards, sha256):
+    """Load the module a second time in this guest and repeat the whole smoke.
+
+    Re-running the complete chain re-publishes the nodes, re-runs CUDA and the model
+    through the namespace launcher and brings both cards up from scratch a second time;
+    a bare `insmod` would prove much less about whether a second load still works.
+    """
+    clear_result_dir()
+    try:
+        second = run_guest(cards, sha256)
+    except (OSError, ValueError, Refused, subprocess.SubprocessError) as error:
+        return {"passed": False, "error": str(error)[:600]}
+    return {
+        "passed": second.get("runtime_rc") == 0 and second.get("model_rc") == 0,
+        "cuda_rc": second.get("cuda_rc"), "runtime_rc": second.get("runtime_rc"),
+        "model_rc": second.get("model_rc"), "layers": second.get("layers"),
+        "completion": second.get("completion"),
+        "card_devices": second.get("card_devices"), "perf": second.get("perf"),
+    }
+
+
+def lifecycle(cards, sha256, result):
+    """Teardown, and an optional second load, after the run's own record is out.
+
+    The successful run is printed first under its own marker, so a teardown that hangs the
+    guest cannot take the evidence of the run that already passed with it. The single
+    terminal record the host-side verifier requires is printed last and carries the
+    teardown result. `passed` keeps its meaning (the smoke passed); the teardown verdict
+    is `teardown_rc` and the process exit code.
+    """
+    print("PASCAL_PARITY_RUN " + json.dumps({
+        "passed": True, "cards": result.get("cards"),
+        "card_devices": result.get("card_devices"),
+        "cuda_ordinals": result.get("cuda_ordinals"),
+        "cuda_visible_devices": result.get("cuda_visible_devices"),
+        "layers": result.get("layers"), "completion": result.get("completion"),
+        "perf": result.get("perf"),
+    }, separators=(",", ":")), flush=True)
+    print("PASCAL_PARITY_UNLOAD_START", flush=True)
+    report = unload_driver(cards)
+    print("PASCAL_PARITY_UNLOAD " + json.dumps(report, separators=(",", ":")), flush=True)
+    result["unload"] = report
+    removed = report["module_use_count_after"] is None
+    rc = 0 if removed else 1
+    if cmdline_value("pascal_reload_check", "") == "1":
+        print("PASCAL_PARITY_RELOAD_START", flush=True)
+        reload_report = (reload_driver(cards, sha256) if removed
+                         else {"passed": False, "error": "the module was still loaded"})
+        print("PASCAL_PARITY_RELOAD " + json.dumps(reload_report, separators=(",", ":")),
+              flush=True)
+        result["reload"] = reload_report
+        rc = 0 if reload_report.get("passed") else 1
+    result["teardown_rc"] = rc
+    print(PREFIX + json.dumps(result, separators=(",", ":")), flush=True)
+    return rc
 
 
 def _device_entry(entry):
@@ -332,6 +539,19 @@ def main():
     except (OSError, ValueError, Refused, subprocess.SubprocessError) as error:
         print(PREFIX + json.dumps({"passed": False, "error": str(error)[:800]}), flush=True)
         return 1
+    if args.verify_serial is None and cmdline_value("pascal_unload_check", "") == "1":
+        try:
+            return lifecycle(cards, args.sha256, result)
+        except Exception as error:  # noqa: BLE001 - the record must survive any defect
+            # The teardown is a second experiment on top of a run that already passed, so
+            # no defect in it may cost the run's record: every escape is caught here, not
+            # just the expected ones.
+            print("PASCAL_PARITY_LIFECYCLE_ERROR " + json.dumps({
+                "error": f"{error.__class__.__name__}: {str(error)[:340]}"}), flush=True)
+            result["teardown_rc"] = 1
+            result["lifecycle_error"] = f"{error.__class__.__name__}: {str(error)[:340]}"
+            print(PREFIX + json.dumps(result, separators=(",", ":")), flush=True)
+            return 1
     print(PREFIX + json.dumps(result, separators=(",", ":")), flush=True)
     return 0
 

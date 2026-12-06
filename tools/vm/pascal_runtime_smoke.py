@@ -63,6 +63,19 @@ def model_timeout_seconds(default=50):
         return default
 
 
+def clock_timeout_seconds(default=120):
+    """The clock/probe stage budget, raised from the guest command line.
+
+    The stage has to hold a bandwidth window, a llama run and two strace runs; on a
+    card that is still at its boot clocks that is minutes, not the 120 s the clock
+    probe alone needed.
+    """
+    try:
+        return int(cmdline_value("pascal_clock_timeout", ""))
+    except (TypeError, ValueError):
+        return default
+
+
 def identity_timeout_seconds(default=90):
     """The CUDA identity budget: 90 s unless the cmdline asks for more.
 
@@ -94,6 +107,16 @@ TENSOR_SPLIT = re.compile(
 )
 GENERATION = re.compile(r"generate: n_ctx = 256, n_batch = 16, n_predict = 8(?:,|$)")
 EVAL = re.compile(r"common_perf_print:\s+eval time\s*=\s*\d+[.,]\d+\s*ms\s*/\s*7 runs\b")
+# llama's own stage timers, as `common_perf_print` writes them in b12359. The decimal
+# separator is the binary's own, so both `.` and `,` are accepted:
+#   common_perf_print:        load time =    1315,63 ms
+#   common_perf_print: prompt eval time =    1308,95 ms /     5 tokens (  261,79 ms per token,     3,82 tokens per second)
+#   common_perf_print:        eval time =     216,93 ms /     7 runs   (   30,99 ms per token,    32,27 tokens per second)
+LOAD_PERF = re.compile(r"common_perf_print:\s*load time\s*=\s*(\d+[.,]\d+)\s*ms")
+PROMPT_PERF = re.compile(
+    r"common_perf_print:\s*prompt eval time\s*=\s*(\d+[.,]\d+)\s*ms\s*/\s*(\d+)\s+tokens")
+DECODE_PERF = re.compile(
+    r"common_perf_print:\s*eval time\s*=\s*(\d+[.,]\d+)\s*ms\s*/\s*(\d+)\s+runs")
 # What the offline check assumes when the command line cannot say how many devices
 # were selected: a log with one device line is a one-card run, two lines a two-card
 # run. A two-card run with only one device line is refused by the count check.
@@ -421,6 +444,49 @@ def model_command(binary, model, count=1):
     return command
 
 
+def perf_command(binary, model, count=1, tokens=64):
+    """`model_command` with a longer decode, for a rate that is not seven samples wide.
+
+    Every flag that decides the graph stays exactly as `model_command` sets it; only the
+    generation window widens. The acceptance record still comes from the seven-run
+    window above, so this second stage adds a measurement without changing a criterion.
+    """
+    command = model_command(binary, model, count)
+    command[command.index("-n") + 1] = str(tokens)
+    command[command.index("-c") + 1] = "128"
+    return command
+
+
+def _rate(runs, millis):
+    """Tokens per second from llama's own run count and millisecond total."""
+    if not runs or not millis or millis <= 0:
+        return None
+    return round(runs * 1000.0 / millis, 3)
+
+
+def perf_summary(log):
+    """llama's own stage timers from one verbose log.
+
+    The numbers are llama's wall-clock `common_perf_print` lines, not a stopwatch around
+    the process, so the model load, the shell and the serial console stay out of them. A
+    stage that did not run is reported as None instead of being guessed: an absent timer
+    must not read as a fast one.
+    """
+    load = LOAD_PERF.search(log)
+    prompt = PROMPT_PERF.search(log)
+    decode = DECODE_PERF.search(log)
+    summary = {
+        "load_ms": float(load.group(1).replace(",", ".")) if load else None,
+        "prompt_ms": float(prompt.group(1).replace(",", ".")) if prompt else None,
+        "prompt_tokens": int(prompt.group(2)) if prompt else None,
+        "decode_ms": float(decode.group(1).replace(",", ".")) if decode else None,
+        "decode_runs": int(decode.group(2)) if decode else None,
+    }
+    summary["prompt_tok_s"] = _rate(summary["prompt_tokens"], summary["prompt_ms"])
+    summary["decode_tok_s"] = _rate(summary["decode_runs"], summary["decode_ms"])
+    return summary
+
+
 def run_guest(args):
     # The namespace launcher passes the staged cards as plain names, one argv each.
     expected = staged_cards(args.cards)
@@ -457,6 +523,20 @@ def run_guest(args):
         check_cuda(rc, out)
     except (Refused, ValueError) as error:
         raise Refused(f"{error}; {cuda_progress(out)}") from error
+    clock = None
+    if args.clock_probe is not None:
+        crc, cout, clog = run_capture([sys.executable, str(args.clock_probe.resolve())],
+                                      env, clock_timeout_seconds(), args.output, "clock")
+        (args.output / "clock-command.json").write_text(
+            json.dumps({"argv": [sys.executable, str(args.clock_probe.resolve())],
+                        "returncode": crc}))
+        marker = [line for line in clog.splitlines() if line.startswith("CLOCK_PROBE ")]
+        if crc or len(marker) != 1:
+            # A probe that could not take its readings is reported as absent, never as a
+            # zero clock: an unread frequency must not read as a slow one.
+            clock = {"error": f"probe rc={crc}", "log": clog[-400:]}
+        else:
+            clock = json.loads(marker[0][len("CLOCK_PROBE "):])
     binary = args.llama.resolve()
     env["LD_LIBRARY_PATH"] = str(binary.parent) + (
         ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
@@ -474,10 +554,38 @@ def run_guest(args):
                            if device["cuda"] == ordinal)}
         for (card, device_id), ordinal in zip(expected, ordinals)
     ]
+    # Throughput is read from llama's own stage timers in two windows of the same
+    # workload: the seven-run window the acceptance criteria pin, and a wider one staged
+    # on request. A stopwatch around the process would measure the model load, the shell
+    # and the serial console instead of the cards.
+    perf = {"stage": "acceptance", "requested_tokens": 8, **perf_summary(log)}
+    if cmdline_value("pascal_perf_stage", "") == "1":
+        try:
+            tokens = int(cmdline_value("pascal_perf_tokens", "64"))
+        except ValueError:
+            raise Refused("pascal_perf_tokens is not an integer")
+        if tokens < 8:
+            raise Refused("pascal_perf_tokens is too small to time")
+        pcommand = perf_command(binary, args.model.resolve(), count, tokens)
+        prc, _, plog = run_capture(pcommand, env, model_timeout_seconds(), args.output, "perf")
+        (args.output / "perf-command.json").write_text(
+            json.dumps({"argv": pcommand, "returncode": prc}))
+        perf = {"stage": "extended", "requested_tokens": tokens, **perf_summary(plog)}
+        if prc or perf["decode_tok_s"] is None:
+            raise Refused(f"the timed decode stage did not complete (rc={prc})")
+    # stderr, not stdout: the outer guest parses this process's whole stdout as one JSON
+    # record, so a marker on stdout would make that record unparseable. The perf data also
+    # rides in the record itself, under "perf".
+    print("PASCAL_PARITY_PERF " + json.dumps(perf, separators=(",", ":")),
+          file=sys.stderr, flush=True)
+    if clock is not None:
+        print("PASCAL_PARITY_CLOCK " + json.dumps(clock, separators=(",", ":")),
+              file=sys.stderr, flush=True)
     return {
         "card": expected[0][0], "cards": [card for card, _ in expected],
         "bdf": bdfs[expected[0][0]], "card_devices": card_devices,
         "cuda_ordinals": ordinals, "cuda_visible_devices": env["CUDA_VISIBLE_DEVICES"],
+        "perf": perf, "clock": clock,
         **evidence,
     }
 
@@ -494,6 +602,9 @@ def main(argv=None):
     run.add_argument("cards", nargs="+", choices=list(CARDS))
     for option in ("llama", "model", "cuda-smoke", "output"):
         run.add_argument("--" + option, type=Path, required=True)
+    run.add_argument("--clock-probe", type=Path,
+                     help="optional guest clock/bandwidth probe, run between the CUDA "
+                          "smoke and the model stage and reported beside them")
     check = sub.add_parser("check")
     check.add_argument("cards", nargs="+", choices=list(CARDS))
     check.add_argument("--stdout", type=Path, required=True)
