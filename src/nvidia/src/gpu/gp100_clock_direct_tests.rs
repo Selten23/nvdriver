@@ -168,19 +168,68 @@ fn the_prom_p0_maximum_maps_to_the_boards_top_ndiv() {
     assert_eq!(NAFLL_NDIV_MAX, 106);
 }
 
+/// Every request word the stock capture read on this board as `(NDIV, word)`: GPC, XBAR and
+/// SYS from `regs-watch.jsonl` (46 samples; 12, 7 and 6 distinct NDIVs) plus the top point the
+/// reference pass read (`paired-samples.txt`: GPC NDIV 106). The three domains carry the same
+/// bits outside NDIV, so one word per NDIV is the whole search space the capture leaves.
+fn captured_words() -> std::vec::Vec<(u16, u32)> {
+    std::vec![
+        // GPC, 0x13_2a58.
+        (32, 0x00f0_0204),
+        (34, 0x00f0_0224),
+        (35, 0x00f0_0234),
+        (37, 0x00f0_0254),
+        (41, 0x00f0_0294),
+        (42, 0x00f0_02a4),
+        (67, 0x00f0_0434),
+        (85, 0x00f0_0554),
+        (92, 0x00f0_05c4),
+        (93, 0x00f0_05d4),
+        (95, 0x00f0_05f4),
+        (105, 0x00f0_0694),
+        (106, 0x00f0_06a4),
+        // XBAR, 0x13_6458.
+        (61, 0x00f0_03d4),
+        (67, 0x00f0_0434),
+        (85, 0x00f0_0554),
+        (91, 0x00f0_05b4),
+        (92, 0x00f0_05c4),
+        (95, 0x00f0_05f4),
+        (104, 0x00f0_0684),
+        // SYS, 0x13_6e58.
+        (66, 0x00f0_0424),
+        (77, 0x00f0_04d4),
+        (82, 0x00f0_0524),
+        (83, 0x00f0_0534),
+        (86, 0x00f0_0564),
+        (95, 0x00f0_05f4),
+    ]
+}
+
 #[test]
-fn a_word_is_only_changed_in_its_ndiv_field() {
-    let boot = 0x00f0_0204;
-    assert_eq!(request_word(boot, 106), 0x00f0_06a4);
-    assert_eq!(request_word(boot, 32), boot);
-    assert_eq!(request_ndiv(0x00f0_06a4), 106);
-    assert_eq!(request_ndiv(0x00f0_0204), 32);
-    // Every bit outside bits 12:4 is what it was, and the invariant is what the capture saw.
-    for ndiv in [32u16, 61, 95, 104, 106] {
-        let word = request_word(boot, ndiv);
-        assert_eq!(word & !NAFLL_NDIV_MASK, boot & !NAFLL_NDIV_MASK);
-        assert_eq!(word & !NAFLL_NDIV_MASK, NAFLL_SW_REQ_INVARIANT);
+fn every_captured_word_has_the_same_bits_outside_ndiv() {
+    for (ndiv, word) in captured_words() {
+        assert_eq!(request_ndiv(word), ndiv, "word {word:#010x}");
+        assert_eq!(
+            word & !NAFLL_NDIV_MASK,
+            NAFLL_SW_REQ_INVARIANT,
+            "word {word:#010x}"
+        );
+        // The word the move writes for that NDIV is the captured one, bit for bit.
+        assert_eq!(captured_request_word(ndiv), word, "ndiv {ndiv}");
     }
+    // The words of the move: the three domains at the top, and the boot point.
+    assert_eq!(captured_request_word(106), 0x00f0_06a4);
+    assert_eq!(captured_request_word(104), 0x00f0_0684);
+    assert_eq!(captured_request_word(95), 0x00f0_05f4);
+    assert_eq!(captured_request_word(32), 0x00f0_0204);
+    // The bits this card boots with under this driver are not the capture's, and are not what
+    // the move writes (`pd-stages.txt`: `gpc_raw 0x002006ac` after the move).
+    assert_ne!(captured_request_word(106), 0x0020_06ac);
+    assert_ne!(0x0020_020c & !NAFLL_NDIV_MASK, NAFLL_SW_REQ_INVARIANT);
+    // `request_word` still replaces only the NDIV field: the way out uses it.
+    assert_eq!(request_word(0x0020_020c, 106), 0x0020_06ac);
+    assert_eq!(request_word(0x00f0_0204, 32), 0x00f0_0204);
 }
 
 #[test]
@@ -484,12 +533,30 @@ fn apply_refuses_a_line_that_is_not_a_plain_output() {
     assert_eq!(model.writes, writes);
 }
 
+/// The words this card boots with under this driver: the live runs read another value outside
+/// NDIV than the capture did (`0x0020_000c` against `0x00f0_0004`; `run-clockon2/pd-stages.txt`
+/// has `gpc_raw 0x002006ac`, `xbar_raw 0x0020068c`, `sys_raw 0x002005fc` after the move, and
+/// `run-clockoff/` the same shape before it). The XBAR and SYS NDIVs are the ones the live runs
+/// read in the boot state (750 MHz = 60, 812.5 MHz = 65).
+fn our_driver_boot_state() -> std::vec::Vec<(u32, u32)> {
+    let mut state = captured_boot_state();
+    for (offset, value) in state.iter_mut() {
+        match *offset {
+            0x13_2a58 => *value = 0x0020_020c,
+            0x13_6458 => *value = 0x0020_03cc,
+            0x13_6e58 => *value = 0x0020_041c,
+            _ => {}
+        }
+    }
+    state
+}
+
 #[test]
 fn apply_reports_a_request_word_that_lacks_the_captured_invariant() {
     let mut state = captured_boot_state();
     for (offset, value) in state.iter_mut() {
         if *offset == 0x13_2a58 {
-            *value = 0x00e0_0204; // a different top half
+            *value = 0x00e0_0204; // a top half no sample of the capture carries
         }
     }
     let mut model = Model::new(&state);
@@ -498,8 +565,35 @@ fn apply_reports_a_request_word_that_lacks_the_captured_invariant() {
     else {
         panic!("apply refused");
     };
+    // Reported, and the word it writes is the capture's, not the boot word's.
     assert!(applied.word_untouched);
-    assert_eq!(model.raw(0x13_2a58), 0x00e0_06a4);
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_06a4);
+}
+
+#[test]
+fn the_move_writes_the_captured_word_from_the_drivers_own_boot_mode() {
+    let mut model = Model::new(&our_driver_boot_state());
+    assert_eq!(model.raw(0x13_2a58), 0x0020_020c);
+    let Outcome::Applied { applied, saved } =
+        apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
+    else {
+        panic!("apply refused");
+    };
+    assert!(applied.word_untouched);
+    // The three words the move leaves are the three the capture read at those NDIVs, on a card
+    // that booted with other bits there.
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_06a4);
+    assert_eq!(model.raw(0x13_6458), 0x00f0_0684);
+    assert_eq!(model.raw(0x13_6e58), 0x00f0_05f4);
+    // The loop is at the target NDIV on the GPC domain.
+    let gpc_debug2 = model.read32(0x13_2a00 + NAFLL_OFF_DEBUG2).unwrap();
+    assert_eq!(debug2_ndiv(gpc_debug2), 106);
+    // And the card's own words come back exactly: the rollback does not leave the captured mode
+    // behind.
+    restore(&mut model, &saved);
+    assert_eq!(model.raw(0x13_2a58), 0x0020_020c);
+    assert_eq!(model.raw(0x13_6458), 0x0020_03cc);
+    assert_eq!(model.raw(0x13_6e58), 0x0020_041c);
 }
 
 #[test]

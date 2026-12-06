@@ -59,18 +59,34 @@
 //!   nothing; there is no hard-coded fallback target. [`GPC_TOP_KHZ`] is this board's
 //!   documented 1328.5 MHz and is what the kernel-side default equals, but a board whose
 //!   PROM cannot be read is left alone.
-//! - **Only the NDIV field is written.** [`request_word`] preserves every other bit of the
-//!   request word that is read back, and [`Applied::word_untouched`] reports when those bits
-//!   differ from [`NAFLL_SW_REQ_INVARIANT`] instead of forcing them.
+//! - **The request word is the one the capture read.** [`captured_request_word`] writes the
+//!   bits outside NDIV exactly as every sample of the capture carries them
+//!   ([`NAFLL_SW_REQ_INVARIANT`]), so the move ends on the word the vendor's own driver had in
+//!   this register at that NDIV, not on the bits this card happened to boot with.
+//!   [`Applied::word_untouched`] still *reports* a read-back word that lacks the captured
+//!   invariant; it no longer decides the bits that are written.
 //! - **Rollback is read, not intended.** [`restore`] is the only writer on the way out; the
 //!   kernel caller then reads the word back and DEBUG2
 //!   (`RESTORE_EXPECTED`/`RESTORE_ACTUAL`/`RESTORE_DEBUG2` notes).
 //!
 //! Three things are *not* verified by the capture that produced these numbers, and the
-//! opt-in stays off by default until they are: the meaning of the request-word bits outside
-//! NDIV (`0x0020_000c` here against the stock `0x00f0_0004`), the rail voltage at the very
-//! top point (the capture's last measured rail pair is NDIV 105, not 106), and the
-//! thermal/energy licence of 1325 MHz under long load. See the report for each.
+//! opt-in stays off by default until they are:
+//!
+//! - **the meaning of the request-word bits outside NDIV.** Their *values* are the capture's
+//!   (`0x00f0_0004`: bits 23:20 = 0xf, bit 3 = 0, bit 2 = 1 in all 46 samples of all three
+//!   domains) and those are what is written; the field *names* are not known, and the words
+//!   this card boots with under this driver carry another value there (`0x0020_000c`: bits
+//!   23:20 = 0x2, bit 3 = 1). Naming the fields needs a vendor register map or a live A/B on
+//!   the card, not this capture;
+//! - **the rail voltage at the very top point.** The capture's last measured rail pair is
+//!   NDIV 105 (duty 83, GPIO code 61 -> 818.75 mV on both halves), read in the same sample
+//!   that has XBAR at the plan's 104 and SYS at the plan's 95; no sample reads the rails while
+//!   GPC is at NDIV 106. A move to 106 therefore writes the highest rail pair this board's own
+//!   driver was ever observed at, never one above it;
+//! - **the thermal/energy licence of 1325 MHz under long load** (the live run was ~90 s and
+//!   read no power).
+//!
+//! See `clock-word-decode-*-from-lead.md` for each, with the sample references.
 
 use super::registers::RegisterIo;
 
@@ -173,8 +189,9 @@ pub const NAFLL_NDIV_SHIFT: u32 = 4;
 pub const NAFLL_DEBUG2_NDIV_MASK: u32 = 0x0000_ff00;
 pub const NAFLL_DEBUG2_NDIV_SHIFT: u32 = 8;
 /// The parts of the request word the capture found identical in every sample, on every domain
-/// and every board state (`0x00f0_0204 & !NAFLL_NDIV_MASK`) — reported by [`Applied`] and never
-/// forced onto a word that does not carry them.
+/// and every board state (`0x00f0_0204 & !NAFLL_NDIV_MASK`, 46 samples of
+/// `regs-watch.jsonl`). [`captured_request_word`] puts exactly this into every word the move
+/// writes; [`Applied::word_untouched`] reports a read-back word that does not carry it.
 pub const NAFLL_SW_REQ_INVARIANT: u32 = 0x00f0_0004;
 
 /// Frequency of one NDIV step, kHz: NDIV x 12.5 MHz reproduces `nvidia-smi`'s SM clock on every
@@ -207,7 +224,12 @@ pub struct CorePoint {
 
 /// The measured rail pairs of this board, ascending by NDIV (see the table above). The last one
 /// is the highest the capture ever read, whatever the loop went on to; a target above it reuses
-/// it, so a move never asks the regulators for more than this board's own driver used.
+/// it, so a move never asks the regulators for more than this board's own driver used. That
+/// last pair is the one the capture read in the sample whose fabric domains are already at the
+/// plan's targets (`regs-watch.jsonl` #04, 2026-12-06T01:23:39: GPC `0x00f00694` = NDIV 105,
+/// XBAR `0x00f00684` = 104, SYS `0x00f005f4` = 95, duty 83, GPIO code 61 -> 818.75 mV on both
+/// halves). No sample of the capture reads the rails while GPC is at NDIV 106, and the pass
+/// that did read NDIV 106 (`paired-samples.txt`) carries no rail register at all.
 pub const CORE_POINTS: [CorePoint; 7] = [
     CorePoint {
         ndiv: 32,
@@ -337,7 +359,8 @@ pub struct Applied {
     pub to_khz: u32,
     pub duty: u16,
     pub vid_code: u16,
-    /// The request word did not carry [`NAFLL_SW_REQ_INVARIANT`] before the write.
+    /// The request word read back before the write did not carry [`NAFLL_SW_REQ_INVARIANT`]
+    /// (reported; the write used [`captured_request_word`] either way).
     pub word_untouched: bool,
 }
 
@@ -384,7 +407,18 @@ pub const fn khz_for_ndiv(ndiv: u16) -> u32 {
     (ndiv as u32) * NAFLL_NDIV_STEP_KHZ
 }
 
-/// `word` with its NDIV field replaced by `ndiv`, every other bit left exactly as it was.
+/// The request word the capture read at `ndiv`: [`NAFLL_SW_REQ_INVARIANT`] with the NDIV field
+/// set. Every sample of `regs-watch.jsonl` carries these bits outside NDIV on all three domains
+/// (46 samples: 12 distinct GPC NDIVs, 7 XBAR, 6 SYS), and the reference pass that read the top
+/// point gives `captured_request_word(106) == 0x00f0_06a4` (`paired-samples.txt`,
+/// `gpc_raw: 0x00f006a4` in eight samples), so the word at any NDIV is fixed by the capture.
+pub const fn captured_request_word(ndiv: u16) -> u32 {
+    NAFLL_SW_REQ_INVARIANT | (((ndiv as u32) << NAFLL_NDIV_SHIFT) & NAFLL_NDIV_MASK)
+}
+
+/// `word` with its NDIV field replaced by `ndiv`, every other bit left exactly as it was. The
+/// way *out* uses this ([`restore`] ramps the loop down from whatever word the register is in
+/// and ends on the saved word); the move up writes [`captured_request_word`].
 pub const fn request_word(word: u32, ndiv: u16) -> u32 {
     (word & !NAFLL_NDIV_MASK) | (((ndiv as u32) << NAFLL_NDIV_SHIFT) & NAFLL_NDIV_MASK)
 }
@@ -507,7 +541,10 @@ fn set_domain_ndiv<R: RegisterIo, D: FnMut(u32)>(
         if is_bus_error(word) {
             return Err(Refusal::NotReady { block, word });
         }
-        let wanted = request_word(word, next);
+        // The capture's word for this NDIV, not the bits the register happens to hold: what the
+        // vendor's driver had in it at this point on this board. A register that does not take
+        // them back reads differently and refuses below instead of moving in an unobserved mode.
+        let wanted = captured_request_word(next);
         wr(regs, block + NAFLL_OFF_SW_FREQ_REQ, wanted);
         let read = rd(regs, block + NAFLL_OFF_SW_FREQ_REQ);
         if read != wanted {
@@ -532,9 +569,12 @@ fn set_domain_ndiv<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
-/// Puts every saved word back. Frequency first (ramped down, never up), then the rails in the
-/// safe order: the rail that must come *down* goes first, and within the GPIO-VID regulator the
-/// lines whose saved level is 1 (which raise the code, lowering the voltage) go before the lines
+/// Puts every saved word back: the ramp-down steps keep whatever bits the register is in
+/// (after a move that is the captured word) and the last write of each domain is the saved word
+/// exactly, so the card ends in the mode it booted in. Frequency first (ramped down, never up),
+/// then the rails in the safe order: the rail that must come *down* goes first, and within the
+/// GPIO-VID regulator the lines whose saved level is 1 (which raise the code, lowering the
+/// voltage) go before the lines
 /// whose level is 0, so no intermediate code is below the lower of the present and the saved
 /// codes.
 pub fn restore<R: RegisterIo>(regs: &mut R, saved: &Saved) {
@@ -662,6 +702,10 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
             });
         }
     }
+    // Reported, not acted on: the word this card boots with under this driver carries
+    // `0x0020_000c` outside NDIV (the live runs read `0x0020_020c` before the move, `gpc_raw`
+    // `0x0020020c` in `run-clockoff/` and `0x002006ac` after it in `run-clockon2/`), which is
+    // not the capture's invariant; the move writes the captured word regardless.
     let word_untouched = saved.sw_req[0] & !NAFLL_NDIV_MASK != NAFLL_SW_REQ_INVARIANT;
     let mut lines = [0u32; VID_LINES.len()];
     for (bit, (line, register)) in lines.iter_mut().zip(VID_LINES).enumerate() {
