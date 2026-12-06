@@ -1,0 +1,477 @@
+//! Tests for `gp100_clock_direct`: the pure decisions against the capture that produced them,
+//! and a register model of this board's clock state for the apply/restore pair.
+
+extern crate std;
+
+use super::*;
+use nv_rs_abi::NvStatus;
+
+/// One register file standing in for the GPU, plus whether the loops follow a write and whether
+/// the GPIO pins follow the line registers.
+struct Model {
+    regs: std::vec::Vec<(u32, u32)>,
+    loop_follows: bool,
+    pins_follow: bool,
+    writes: u32,
+}
+
+impl Model {
+    fn new(initial: &[(u32, u32)]) -> Self {
+        Self {
+            regs: initial.to_vec(),
+            loop_follows: true,
+            pins_follow: true,
+            writes: 0,
+        }
+    }
+
+    fn raw(&self, offset: u32) -> u32 {
+        for &(o, v) in &self.regs {
+            if o == offset {
+                return v;
+            }
+        }
+        u32::MAX
+    }
+
+    fn put(&mut self, offset: u32, value: u32) {
+        for (o, v) in self.regs.iter_mut() {
+            if *o == offset {
+                *v = value;
+                return;
+            }
+        }
+        self.regs.push((offset, value));
+    }
+}
+
+impl RegisterIo for Model {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        for domain in DOMAINS {
+            if offset == domain.block + NAFLL_OFF_DEBUG2 {
+                let ndiv = if self.loop_follows {
+                    request_ndiv(self.raw(domain.block + NAFLL_OFF_SW_FREQ_REQ))
+                } else {
+                    domain.boot_ndiv
+                };
+                return Ok((ndiv as u32) << NAFLL_DEBUG2_NDIV_SHIFT);
+            }
+        }
+        Ok(self.raw(offset))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes += 1;
+        self.put(offset, value);
+        // A plain driven output drives its pin: the level register reflects OUT.
+        if VID_LINES.contains(&offset) && self.pins_follow {
+            if let Some(level) = vid_line_level(value) {
+                let word = (value & !LINE_IN) | (level << 14);
+                self.put(offset, word);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The boot state of this board's clock registers, exactly as the stock capture read them
+/// (`regs-watch.jsonl`, the 405 MHz samples).
+fn captured_boot_state() -> std::vec::Vec<(u32, u32)> {
+    std::vec![
+        (PMC_BOOT_0, BOOT0_GP100),
+        (0x13_2a00, 0x0000_0001),
+        (0x13_2a50, 0x0000_20f0),
+        (0x13_2a58, 0x00f0_0204),
+        (0x13_6400, 0x0000_0001),
+        (0x13_6450, 0x0000_3df0),
+        (0x13_6458, 0x00f0_03d4),
+        (0x13_6e00, 0x0000_0001),
+        (0x13_6e50, 0x0000_42f0),
+        (0x13_6e58, 0x00f0_0424),
+        (CORE_PWM_PERIOD, 0x0000_00a0),
+        (CORE_PWM_DUTY, 0x0000_0042),
+        (0xd610, 0x0000_7000),
+        (0xd614, 0x0000_7000),
+        (0xd618, 0x0000_7000),
+        (0xd628, 0x0000_7000),
+        (0xd62c, 0x0000_2000),
+        (0xd638, 0x0000_2000),
+        (0xd67c, 0x0000_7000),
+    ]
+}
+
+/// The top point the stock driver reached on this board (`paired-samples.txt`: NDIV 106 at
+/// 1328 MHz; the rails from the 105 point of `regs-watch.jsonl`).
+fn captured_top_state() -> std::vec::Vec<(u32, u32)> {
+    std::vec![
+        (PMC_BOOT_0, BOOT0_GP100),
+        (0x13_2a00, 0x0000_0001),
+        (0x13_2a50, 0x0000_69f0),
+        (0x13_2a58, 0x00f0_06a4),
+        (0x13_6400, 0x0000_0001),
+        (0x13_6450, 0x0000_67f0),
+        (0x13_6458, 0x00f0_0684),
+        (0x13_6e00, 0x0000_0001),
+        (0x13_6e50, 0x0000_5ef0),
+        (0x13_6e58, 0x00f0_05f4),
+        (CORE_PWM_PERIOD, 0x0000_00a0),
+        (CORE_PWM_DUTY, 0x0000_0053),
+        (0xd610, 0x0000_7000),
+        (0xd614, 0x0000_2000),
+        (0xd618, 0x0000_7000),
+        (0xd628, 0x0000_7000),
+        (0xd62c, 0x0000_7000),
+        (0xd638, 0x0000_7000),
+        (0xd67c, 0x0000_2000),
+    ]
+}
+
+#[test]
+fn ndiv_step_reproduces_every_captured_point() {
+    // (NDIV, the SM clock nvidia-smi printed in the same sample) from regs-watch.jsonl and
+    // paired-samples.txt. The ramp transients are not listed: their nvidia-smi reading lags the
+    // register read.
+    let points = [
+        (32u16, 405_000u32),
+        (95, 1_189_000),
+        (105, 1_316_000),
+        (106, 1_328_000),
+    ];
+    for (ndiv, khz) in points {
+        assert_eq!(ndiv_for_khz(khz), Some(ndiv), "khz {khz}");
+        assert_eq!(khz_for_ndiv(ndiv), ndiv as u32 * NAFLL_NDIV_STEP_KHZ);
+    }
+}
+
+#[test]
+fn the_prom_p0_maximum_maps_to_the_boards_top_ndiv() {
+    // BIT 'P' v2 P0 max, domain 0: 2657 in GPC2CLK units = 1328.5 MHz
+    // (`read_prom_gp100_gpc_max_khz`), which is the NDIV 106 the stock driver's own word asks
+    // for.
+    assert_eq!(GPC_TOP_KHZ, 1_328_500);
+    assert_eq!(ndiv_for_khz(GPC_TOP_KHZ), Some(106));
+    assert_eq!(NAFLL_NDIV_MAX, 106);
+}
+
+#[test]
+fn a_word_is_only_changed_in_its_ndiv_field() {
+    let boot = 0x00f0_0204;
+    assert_eq!(request_word(boot, 106), 0x00f0_06a4);
+    assert_eq!(request_word(boot, 32), boot);
+    assert_eq!(request_ndiv(0x00f0_06a4), 106);
+    assert_eq!(request_ndiv(0x00f0_0204), 32);
+    // Every bit outside bits 12:4 is what it was, and the invariant is what the capture saw.
+    for ndiv in [32u16, 61, 95, 104, 106] {
+        let word = request_word(boot, ndiv);
+        assert_eq!(word & !NAFLL_NDIV_MASK, boot & !NAFLL_NDIV_MASK);
+        assert_eq!(word & !NAFLL_NDIV_MASK, NAFLL_SW_REQ_INVARIANT);
+    }
+}
+
+#[test]
+fn debug2_carries_the_loop_ndiv() {
+    assert_eq!(debug2_ndiv(0x0000_20f0), 32);
+    assert_eq!(debug2_ndiv(0x0000_69f0), 105);
+    assert_eq!(debug2_ndiv(0x0000_5ef0), 94);
+}
+
+#[test]
+fn the_loop_up_bit_is_ctrl_bit_zero() {
+    assert!(ctrl_loop_up(0x0000_0001));
+    assert!(!ctrl_loop_up(0x0000_0000));
+    assert!(!ctrl_loop_up(0xbadf_5040));
+    assert!(!ctrl_loop_up(u32::MAX));
+    assert!(is_bus_error(0xbadf_5040));
+    assert!(is_bus_error(0xbad0_0000));
+    assert!(!is_bus_error(0x00f0_0204));
+}
+
+#[test]
+fn rail_pairs_follow_the_capture() {
+    // The two captured ends, the intermediate points, and the rule for a target above the last
+    // captured point.
+    assert_eq!(
+        core_point_for_ndiv(32),
+        Some(CorePoint {
+            ndiv: 32,
+            duty: 66,
+            vid_code: 79
+        })
+    );
+    assert_eq!(core_point_for_ndiv(40).map(|p| p.ndiv), Some(32));
+    assert_eq!(core_point_for_ndiv(95).map(|p| p.duty), Some(73));
+    assert_eq!(
+        core_point_for_ndiv(106),
+        Some(CorePoint {
+            ndiv: 105,
+            duty: 83,
+            vid_code: 61
+        })
+    );
+    // The measured ends of the rail pairs, and the voltages they stand for.
+    assert_eq!(vid_microvolts(79), 706_250);
+    assert_eq!(pwm_microvolts(66, 160), 712_500);
+    assert_eq!(vid_microvolts(61), 818_750);
+    assert_eq!(pwm_microvolts(83, 160), 818_750);
+    // Both rails rise together: the duty climbs while the code falls.
+    assert!(CORE_POINTS[6].duty > CORE_POINTS[0].duty);
+    assert!(CORE_POINTS[6].vid_code < CORE_POINTS[0].vid_code);
+}
+
+#[test]
+fn vid_code_decodes_both_captured_line_sets() {
+    let boot = [0x7000u32, 0x7000, 0x7000, 0x7000, 0x2000, 0x2000, 0x7000];
+    let top = [0x7000u32, 0x2000, 0x7000, 0x7000, 0x7000, 0x7000, 0x2000];
+    assert_eq!(vid_code(&boot), Some(79));
+    assert_eq!(vid_code(&top), Some(61));
+    // A line that is not a plain driven output has no code: OE clear, MODE set, OUT_NEG set.
+    // 0x6000 is a valid level-0 line (OE set, OUT clear, IN high), not a broken one.
+    assert_eq!(
+        vid_code(&[0x6000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000]),
+        Some(126)
+    );
+    assert_eq!(
+        vid_code(&[0x4000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000]),
+        None
+    );
+    assert_eq!(
+        vid_code(&[0x7040, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000]),
+        None
+    );
+    assert_eq!(
+        vid_code(&[0xf000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000, 0x7000]),
+        None
+    );
+    assert_eq!(vid_code(&boot[..6]), None);
+}
+
+#[test]
+fn a_line_write_only_touches_the_out_bit() {
+    // Level 1 -> 0 and 0 -> 1, with OE, IN, OUT_NEG, MODE and the special index preserved.
+    assert_eq!(vid_line_word(0x7000, 0), Some(0x6000));
+    assert_eq!(vid_line_word(0x2000, 1), Some(0x3000));
+    assert_eq!(vid_line_word(0x6000, 0), Some(0x6000));
+    assert_eq!(vid_line_word(0x6000, 1), Some(0x7000));
+    assert_eq!(vid_line_word(0x3000, 0), Some(0x2000));
+    assert_eq!(vid_line_word(0xf000, 0), None);
+    assert_eq!(vid_line_word(0x4000, 0), None);
+    assert_eq!(vid_line_word(0x7040, 0), None);
+}
+
+#[test]
+fn a_refusal_names_a_code_and_the_register_it_stopped_at() {
+    assert_eq!(Refusal::NotGp100(0x1340_00a1).code(), 1);
+    assert_eq!(Refusal::NotAbove.code(), 2);
+    assert_eq!(
+        Refusal::NotReady {
+            block: 0x13_2a00,
+            word: 0xbadf_5040
+        }
+        .code(),
+        3
+    );
+    assert_eq!(
+        Refusal::LoopIgnored {
+            block: 0x13_2a00,
+            ndiv: 32
+        }
+        .word(),
+        32
+    );
+    let line = Refusal::VidLineNotPlain {
+        register: 0xd614,
+        word: 0xf000,
+    };
+    assert_eq!(
+        (line.code(), line.register(), line.word()),
+        (6, 0xd614, 0xf000)
+    );
+    assert_eq!(Refusal::NotAbove.register(), 0);
+    assert_eq!(Refusal::BadTarget.code(), 7);
+}
+
+/// A duty register keeps the trigger bit of the last write pending, so a compare masks it.
+fn masked(offset: u32, value: u32) -> u32 {
+    if offset == CORE_PWM_DUTY {
+        value & PWM_DUTY_MASK
+    } else {
+        value
+    }
+}
+
+#[test]
+fn apply_raises_the_three_loops_and_both_rails_to_the_captured_top() {
+    let mut model = Model::new(&captured_boot_state());
+    let polls = core::cell::Cell::new(0u32);
+    let outcome = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {
+        polls.set(polls.get() + 1)
+    });
+    let Outcome::Applied { applied, .. } = outcome else {
+        panic!("apply refused: {outcome:?}");
+    };
+    assert_eq!(applied.from_ndiv, 32);
+    assert_eq!(applied.to_ndiv, 106);
+    assert_eq!(applied.to_khz, 1_325_000);
+    assert_eq!((applied.duty, applied.vid_code), (83, 61));
+    assert!(!applied.word_untouched);
+    assert!(polls.get() > 0);
+    // Every loop is at the word the stock capture read on this board.
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_06a4);
+    assert_eq!(model.raw(0x13_6458), 0x00f0_0684);
+    assert_eq!(model.raw(0x13_6e58), 0x00f0_05f4);
+    // Both rails at the captured top point.
+    assert_eq!(model.raw(CORE_PWM_PERIOD), 0x0000_00a0);
+    assert_eq!(model.raw(CORE_PWM_DUTY), PWM_TRIGGER | 83);
+    assert_eq!(model.raw(0xd610), 0x7000);
+    assert_eq!(model.raw(0xd614), 0x2000);
+    assert_eq!(model.raw(0xd618), 0x7000);
+    assert_eq!(model.raw(0xd628), 0x7000);
+    assert_eq!(model.raw(0xd62c), 0x7000);
+    assert_eq!(model.raw(0xd638), 0x7000);
+    assert_eq!(model.raw(0xd67c), 0x2000);
+    // The loop's own DEBUG2 followed the request on every domain.
+    let gpc_debug2 = model.read32(0x13_2a00 + NAFLL_OFF_DEBUG2).unwrap();
+    assert_eq!(debug2_ndiv(gpc_debug2), 106);
+    let sys_debug2 = model.read32(0x13_6e00 + NAFLL_OFF_DEBUG2).unwrap();
+    assert_eq!(debug2_ndiv(sys_debug2), 95);
+    assert_eq!(
+        vid_code(&[0x7000, 0x2000, 0x7000, 0x7000, 0x7000, 0x7000, 0x2000]),
+        Some(61)
+    );
+}
+
+#[test]
+fn apply_restores_everything_when_the_loop_ignores_the_write() {
+    // The GP104 failure mode: the word takes the write, the loop does not move.
+    let mut model = Model::new(&captured_boot_state());
+    model.loop_follows = false;
+    let outcome = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    assert!(matches!(
+        outcome,
+        Outcome::Refused(Refusal::LoopIgnored { block, .. }) if block == 0x13_6e00
+    ));
+    // Nothing left behind: the boot state exactly.
+    for (offset, value) in captured_boot_state() {
+        if offset == 0x13_2a50 || offset == 0x13_6450 || offset == 0x13_6e50 {
+            continue; // DEBUG2 is modelled, not stored
+        }
+        assert_eq!(
+            masked(offset, model.raw(offset)),
+            masked(offset, value),
+            "offset {offset:#x}"
+        );
+    }
+}
+
+#[test]
+fn apply_refuses_anything_but_a_gp100_and_never_lowers() {
+    let mut model = Model::new(&captured_boot_state());
+    let writes = model.writes;
+    assert_eq!(
+        apply(&mut model, 0x1340_00a1, GPC_TOP_KHZ, |_| {}),
+        Outcome::Refused(Refusal::NotGp100(0x1340_00a1))
+    );
+    assert_eq!(model.writes, writes);
+    // Already at the top: a refusal, and no write at all.
+    let mut top = Model::new(&captured_top_state());
+    let writes = top.writes;
+    assert_eq!(
+        apply(&mut top, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        Outcome::Refused(Refusal::NotAbove)
+    );
+    assert_eq!(top.writes, writes);
+}
+
+#[test]
+fn apply_refuses_a_loop_that_is_not_up() {
+    let mut state = captured_boot_state();
+    for (offset, value) in state.iter_mut() {
+        if *offset == 0x13_2a00 {
+            *value = 0x0000_0000;
+        }
+    }
+    let mut model = Model::new(&state);
+    let writes = model.writes;
+    assert_eq!(
+        apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        Outcome::Refused(Refusal::NotReady {
+            block: 0x13_2a00,
+            word: 0
+        })
+    );
+    assert_eq!(model.writes, writes);
+}
+
+#[test]
+fn apply_refuses_a_line_that_is_not_a_plain_output() {
+    let mut state = captured_boot_state();
+    for (offset, value) in state.iter_mut() {
+        if *offset == 0xd614 {
+            *value = 0xf000; // OUT_NEG set: the OUT bit is no longer the level
+        }
+    }
+    let mut model = Model::new(&state);
+    let writes = model.writes;
+    assert_eq!(
+        apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        Outcome::Refused(Refusal::VidLineNotPlain {
+            register: 0xd614,
+            word: 0xf000
+        })
+    );
+    assert_eq!(model.writes, writes);
+}
+
+#[test]
+fn apply_reports_a_request_word_that_lacks_the_captured_invariant() {
+    let mut state = captured_boot_state();
+    for (offset, value) in state.iter_mut() {
+        if *offset == 0x13_2a58 {
+            *value = 0x00e0_0204; // a different top half
+        }
+    }
+    let mut model = Model::new(&state);
+    let Outcome::Applied { applied, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
+    else {
+        panic!("apply refused");
+    };
+    assert!(applied.word_untouched);
+    assert_eq!(model.raw(0x13_2a58), 0x00e0_06a4);
+}
+
+#[test]
+fn restore_puts_the_captured_boot_state_back() {
+    let mut model = Model::new(&captured_boot_state());
+    let Outcome::Applied { saved, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}) else {
+        panic!("apply refused");
+    };
+    restore(&mut model, &saved);
+    for (offset, value) in captured_boot_state() {
+        if offset == 0x13_2a50 || offset == 0x13_6450 || offset == 0x13_6e50 {
+            continue;
+        }
+        assert_eq!(
+            masked(offset, model.raw(offset)),
+            masked(offset, value),
+            "offset {offset:#x}"
+        );
+    }
+    assert_eq!(model.raw(CORE_PWM_DUTY) & PWM_DUTY_MASK, 0x42);
+    assert_eq!(model.raw(0xd62c), 0x2000);
+    assert_eq!(model.raw(0xd67c), 0x7000);
+}
+
+#[test]
+fn a_stubborn_pin_gets_the_gpio_trigger() {
+    let mut model = Model::new(&captured_boot_state());
+    model.pins_follow = false;
+    let Outcome::Applied { saved, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}) else {
+        panic!("apply refused");
+    };
+    assert_eq!(model.raw(VID_TRIGGER), 1);
+    restore(&mut model, &saved);
+    // The restore follows the same rule and leaves the lines at their saved words.
+    assert_eq!(model.raw(0xd610), 0x7000);
+    assert_eq!(model.raw(0xd614), 0x7000);
+    assert_eq!(model.raw(CORE_PWM_DUTY), PWM_TRIGGER | 0x42);
+}

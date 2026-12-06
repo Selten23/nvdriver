@@ -146,6 +146,8 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 u32 nv_rs_vram_limit_mb(void);
 size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap);
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci);
+bool nv_rs_gp100_core_clock(void);
+u32 nv_rs_gp100_core_clock_mhz(void);
 u32 nv_rs_p100_hbm_ndiv(void);
 size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_ga100_hbm_ndiv(void);

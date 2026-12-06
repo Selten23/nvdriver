@@ -2845,6 +2845,7 @@ fn try_gp100_signed_runtime(
     {
         let mut guard = unsafe { lease.lock_register_io()? };
         tune_gp100_hbm(lease, pci, &mut guard)?;
+        unsafe { crate::gp100_core_clock::apply(pci, &mut guard) };
         note_gp100_copy_engines(pci, &mut guard);
     }
     let result = firmware.run_runtime_gp100(
@@ -2872,7 +2873,12 @@ fn try_gp100_signed_runtime(
     });
     note_gp107_retirement(pci);
     let restored = restore_gp100_hbm_after_runtime(lease, pci);
-    result.and(restored).map(|()| true)
+    let restored_clock = if unsafe { crate::gp100_core_clock::restore_after_runtime(lease, pci) } {
+        Ok(())
+    } else {
+        Err(-5)
+    };
+    result.and(restored).and(restored_clock).map(|()| true)
 }
 
 /// The clock plan parameters of one GP100 runtime start (`gp100_plan_default`). While it lives
@@ -3022,6 +3028,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
         tune_gp100_hbm(lease, pci, &mut guard)?;
+        // Opt-in direct GP100 core clock (`gp100_core_clock`): this board's own NAFLL request
+        // words and rail pairs, applied under the same lock as the HBM2 tune and put back when
+        // the runtime ends.
+        unsafe { crate::gp100_core_clock::apply(pci, &mut guard) };
     }
     // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
     // Any pending baseline from an earlier failed restore or failed rollback lives in
@@ -3196,6 +3206,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
+            let _ = crate::gp100_core_clock::restore_after_runtime(lease, pci);
             crate::rmapi_node::deactivate_runtime(pci);
             return match restore_err {
                 Some(err) => Err(err),
@@ -3239,6 +3250,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else if runtime {
         Ok(())
     } else {
+        // No runtime was taken: the register lock is free, so the opt-in clock (if it ran) goes
+        // back before the start reports the refusal.
+        let _ = unsafe { crate::gp100_core_clock::restore_after_runtime(lease, pci) };
         Err(-95)
     }
 }

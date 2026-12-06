@@ -16,6 +16,7 @@ mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
 mod pascal_devinit;
+mod gp100_core_clock;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
 #[cfg(not(nv_rs_edu_guest))]
