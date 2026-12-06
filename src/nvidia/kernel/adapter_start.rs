@@ -3165,7 +3165,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(err) = crate::rmapi_node::activate_legacy_runtime(
                 lease,
                 profile,
                 main_ctx_size,
@@ -3173,7 +3173,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
                 None,
                 None,
-            )?;
+            ) {
+                // The clock plan was applied under the register lock well above this call, and
+                // the rollback below is reached only on success: a refusal here has to put the
+                // clock back itself or the board stays tuned with no owner. The register lock was
+                // dropped above, so this takes it fresh, as the successful path does; a device
+                // with no record is a no-op.
+                let _ = crate::gp100_core_clock::restore_after_runtime(lease, pci);
+                return Err(err);
+            }
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             park_legacy_runtime(pci, None, None);
@@ -3255,6 +3263,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     if let Some(err) = restore_err {
+        // A failing start carries the opt-in clock's state with no owner either, so it goes back
+        // here exactly as it does on the branch below.
+        let _ = unsafe { crate::gp100_core_clock::restore_after_runtime(lease, pci) };
         Err(err)
     } else if runtime {
         Ok(())

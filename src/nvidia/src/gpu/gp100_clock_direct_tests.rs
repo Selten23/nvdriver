@@ -102,6 +102,15 @@ impl RegisterIo for Model {
             // Accepted on the bus, never taken by the regulator.
             return Ok(());
         }
+        // A write to a line register commands its OUT bit; the pin level (`LINE_IN`) is not the
+        // word's to set, so a saved word written back does not carry the pin with it. Only the
+        // pin-follow and trigger paths below move a pin, which is what makes a restore that
+        // omits the trigger visible: the pin stays where it was.
+        let value = if VID_LINES.contains(&offset) {
+            (value & !LINE_IN) | (self.raw(offset) & LINE_IN)
+        } else {
+            value
+        };
         self.put(offset, value);
         if offset == VID_TRIGGER && self.trigger_moves_pins {
             for &register in &VID_LINES {
@@ -511,6 +520,31 @@ fn apply_refuses_a_board_whose_boot_rail_is_not_the_captured_pair() {
     }
 }
 
+/// A card whose line registers encode the captured pair while a pin has not followed them: the
+/// gate admits on the pair the regulator *sees*, so this is refused before the first write rather
+/// than after the rails have already moved.
+#[test]
+fn apply_refuses_a_board_whose_pin_does_not_carry_the_commanded_code() {
+    let mut state = captured_boot_state();
+    for entry in state.iter_mut() {
+        if entry.0 == VID_LINES[0] {
+            // The command still encodes code 79 (OE and OUT set) while the pin reads 0.
+            entry.1 = LINE_OE | LINE_OUT;
+        }
+    }
+    let mut model = Model::new(&state);
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    assert_eq!(
+        outcome,
+        Outcome::Refused(Refusal::RailNotCaptured {
+            duty: 66,
+            vid_code: 78
+        })
+    );
+    assert_eq!(model.writes, 0, "the gate must run before the first write");
+    assert_eq!(pin_code(&model), 78);
+}
+
 #[test]
 fn apply_raises_the_three_loops_and_both_rails_to_the_captured_top() {
     let mut model = Model::new(&captured_boot_state());
@@ -835,19 +869,22 @@ fn a_pwm_write_that_does_not_land_refuses_without_raising_the_clocks() {
     let mut model = Model::new(&captured_boot_state());
     model.stuck_duty = true;
     let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
-    // The duty write was accepted and dropped: the PWM rail is still at the boot point while
-    // the GPIO rail has moved, and the move refuses instead of ramping the clocks onto a pair
-    // it never reached.
+    // The duty write was accepted and dropped: the PWM rail is still at the boot point. The
+    // slave is read back before the master moves, so the GPIO-VID rail is still on the card's
+    // boot code (79, not the point's 61) and the refusal names the pair the regulator is
+    // actually on. The move never enters the interval with the PWM rail below the VID rail.
     assert!(
         matches!(
             outcome,
             Outcome::Refused(Refusal::RailNotConfirmed {
                 duty: 66,
-                vid_code: 61
+                vid_code: 79
             })
         ),
         "{outcome:?}"
     );
+    // The master never rose: the pins are where the card booted.
+    assert_eq!(pin_code(&model), 79);
     assert_eq!(model.raw(0x13_2a58), 0x00f0_0204);
     assert_eq!(model.raw(0x13_6e58), 0x00f0_0424);
 }

@@ -27,6 +27,19 @@
 //! register lock after Devinit and before the ACR/FECS bring-up, and back next to
 //! `restore_gp100_hbm_after_runtime` when that runtime ends.
 //!
+//! One record per device. [`save`] updates the record a token already holds instead of opening a
+//! second one, because one teardown consumes one record: a second record under the same token
+//! would outlive the teardown that took the first and put a stale baseline back later. Before a
+//! new tune, [`apply`] drains the record a failed teardown left behind, since tuning on top of
+//! one would take a second baseline and leave the first with no owner.
+//!
+//! The token is the PCI pointer, which a later card can take over, so the record also carries the
+//! identity the gate reads (`device | revision << 16`, [`note::REFUSAL_WORD`]'s packing): a
+//! record that does not name the card answering at the token is never written back. The identity
+//! is the device id and revision, not a serial: a same-model card that takes the token over is
+//! not distinguishable here, and `direct::apply`'s own rail gate is what then decides that card
+//! on its own rails.
+//!
 //! Nothing here is invented: the target is BIT `'P'` v2 P0 of this board's PROM, the NDIV step
 //! and the rail pairs are the stock driver's own registers on this board, and the loop is
 //! confirmed against DEBUG2 (which the firmware updates) rather than against the word just
@@ -49,7 +62,10 @@ const SLOTS: usize = 8;
 mod note {
     /// 0 refused, 1 applied (and saved), 2 restored (rollback *confirmed*), 3 the save table was
     /// full, 4 the clock was moved and its rollback is unconfirmed, 5 the same with no room to
-    /// keep the state for a later attempt.
+    /// keep the state for a later attempt, 6 a record could not be retired before a new tune,
+    /// which was therefore not attempted and the record is still held, 7 the record at this
+    /// token names another card (see [`note::REFUSAL_WORD`]) and nothing was written, 8 as 6 with
+    /// no room left to keep the record.
     pub const PHASE: u32 = 0x4c47_0430;
     /// `gp100_clock_direct::Refusal::code`.
     pub const REFUSAL: u32 = 0x4c47_0431;
@@ -86,12 +102,16 @@ struct Slot {
     /// The device this slot belongs to; 0 is free. The raw token is what the bring-up and the
     /// teardown of one start both hold.
     cookie: AtomicU64,
+    /// The identity of the card the words were read from ([`identity_word`]): the token can be
+    /// reused by a later card, and these words are not its boot state.
+    identity: AtomicU32,
     words: [AtomicU32; SAVED_WORDS],
 }
 
 static SAVED: [Slot; SLOTS] = [const {
     Slot {
         cookie: AtomicU64::new(0),
+        identity: AtomicU32::new(0),
         words: [const { AtomicU32::new(0) }; SAVED_WORDS],
     }
 }; SLOTS];
@@ -117,13 +137,46 @@ fn unpack(words: &[u32; SAVED_WORDS]) -> direct::Saved {
     saved
 }
 
-/// Keeps `saved` for `pci`. False when every slot is taken (the caller must undo the move).
-fn save(pci: *mut core::ffi::c_void, saved: &direct::Saved) -> bool {
+/// `device | revision << 16`: the packing the `NotThisBoard` note carries an identity in, so one
+/// word is the whole of what a record is checked against.
+fn identity_word(board: direct::Board) -> u32 {
+    u32::from(board.device) | u32::from(board.revision) << 16
+}
+
+/// The slot holding `pci`'s record, if any. The token is the pointer, so a caller that already
+/// holds the register lock asks this without touching the card.
+fn slot_of(pci: *mut core::ffi::c_void) -> Option<&'static Slot> {
+    let cookie = pci as u64;
+    if cookie == 0 {
+        return None;
+    }
+    SAVED
+        .iter()
+        .find(|slot| slot.cookie.load(Ordering::Acquire) == cookie)
+}
+
+/// Keeps `saved` for `pci`, which was read from `board`. False when every slot is taken (the
+/// caller must undo the move).
+///
+/// A token that already holds a record is updated in place and never given a second slot: one
+/// teardown consumes one record, so a second record under the same token would outlive the
+/// teardown that took the first and put a stale baseline back later. Callers only reach this with
+/// words read from a card that is not holding an undrained baseline ([`apply`] drains first), so
+/// the update cannot overwrite a baseline still owed to a card.
+fn save(pci: *mut core::ffi::c_void, board: direct::Board, saved: &direct::Saved) -> bool {
     let cookie = pci as u64;
     if cookie == 0 {
         return false;
     }
     let words = pack(saved);
+    let identity = identity_word(board);
+    if let Some(slot) = slot_of(pci) {
+        slot.identity.store(identity, Ordering::Release);
+        for (word, value) in slot.words.iter().zip(words.iter().copied()) {
+            word.store(value, Ordering::Release);
+        }
+        return true;
+    }
     for slot in &SAVED {
         if slot
             .cookie
@@ -132,7 +185,8 @@ fn save(pci: *mut core::ffi::c_void, saved: &direct::Saved) -> bool {
         {
             continue;
         }
-        for (word, value) in slot.words.iter().zip(words) {
+        slot.identity.store(identity, Ordering::Release);
+        for (word, value) in slot.words.iter().zip(words.iter().copied()) {
             word.store(value, Ordering::Release);
         }
         return true;
@@ -155,6 +209,31 @@ fn take(pci: *mut core::ffi::c_void) -> Option<direct::Saved> {
         return Some(unpack(&words));
     }
     None
+}
+
+/// What a token holds, as a restore has to decide it: the words are only this card's own if the
+/// identity the record carries is the identity the card answers with now.
+enum Retained {
+    /// Nothing is held for this token.
+    None,
+    /// The record belongs to the card answering here.
+    Ours(direct::Saved),
+    /// The record names another card. The pointer was reused, so those words are not the boot
+    /// state of anything that still exists, and no register is written from them.
+    Foreign,
+}
+
+fn take_retained(pci: *mut core::ffi::c_void, identity: u32) -> Retained {
+    let Some(slot) = slot_of(pci) else {
+        return Retained::None;
+    };
+    if slot.identity.load(Ordering::Acquire) != identity {
+        return Retained::Foreign;
+    }
+    match take(pci) {
+        Some(saved) => Retained::Ours(saved),
+        None => Retained::None,
+    }
 }
 
 /// The identity of the card behind `pci`, as the gate needs it: the full 16-bit PCI device id
@@ -186,10 +265,21 @@ pub const BOARD: direct::Board = direct::Board::P100;
 /// Applies the opt-in move for `pci` under the caller's register lock. Never fails a start: a
 /// refusal is noted and the boot clocks stay.
 ///
+/// A record this device still holds is drained first (note 6/8 when that cannot be done, and the
+/// tune is not attempted): it is a baseline an earlier teardown could not retire, and tuning on
+/// top of it would leave two records for one card with the first one owed to nobody.
+///
 /// # Safety
 /// The caller holds the RM API lock and the device's register lock, as `tune_gp100_hbm` does.
 pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters) {
     if !unsafe { nv_rs_gp100_core_clock() } {
+        return;
+    }
+    if occupied(pci) && !unsafe { restore_locked(pci, guard) } {
+        // The record is still (6) or no longer (8) held; either way the card may still be on the
+        // move that record described, and this start does not put a second one on top of it.
+        let kept = occupied(pci);
+        unsafe { nv_rs_bringup_note(pci, note::PHASE, if kept { 6 } else { 8 }) };
         return;
     }
     let board = board_of(pci, guard);
@@ -213,7 +303,7 @@ pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
     });
     match outcome {
         direct::Outcome::Applied { saved, applied } => {
-            if !save(pci, &saved) {
+            if !save(pci, board, &saved) {
                 // No room to remember the move: undo it rather than raise a clock nothing will
                 // put back. 4 when even that undo is unconfirmed: the card may still be tuned
                 // and no later teardown has the state to prove otherwise.
@@ -254,7 +344,7 @@ pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
             // kept for the teardown restore instead of being dropped with the refusal: whatever
             // failed the rollback now, a later `restore_after_runtime` (or the next start) has
             // what it needs to try again. 4 says that; 5 adds that there was no room to keep it.
-            let kept = save(pci, &saved);
+            let kept = save(pci, board, &saved);
             nv_rs_bringup_note(pci, note::REFUSAL, refusal.code());
             nv_rs_bringup_note(pci, note::REFUSAL_REGISTER, refusal.register());
             nv_rs_bringup_note(pci, note::REFUSAL_WORD, refusal.word());
@@ -266,7 +356,8 @@ pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
 /// Puts the saved registers of `pci` back under a register lock the caller already holds.
 /// Returns whether the rollback is **confirmed**: false when a slot held state and the restore
 /// could not prove the card is back at its saved NDIV with both rails at their saved pair. A
-/// slot that holds nothing is not a failure: nothing was moved for this device.
+/// slot that holds nothing — or one whose words name another card, which is left in place
+/// untouched — is not a failure: nothing of this card was moved.
 ///
 /// # Safety
 /// As [`apply`].
@@ -274,8 +365,22 @@ pub(crate) unsafe fn restore_locked(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
 ) -> bool {
-    let Some(saved) = take(pci) else {
+    if slot_of(pci).is_none() {
         return true;
+    }
+    let board = board_of(pci, guard);
+    let saved = match take_retained(pci, identity_word(board)) {
+        Retained::None => return true,
+        Retained::Foreign => {
+            // The token names another card now, so these words are not its boot state and
+            // writing them would be a change with no measurement behind it. The record stays
+            // (it is the only copy of those words) and this card is left exactly as it is; the
+            // identity read in its place is the same packing `NotThisBoard` reports.
+            unsafe { nv_rs_bringup_note(pci, note::REFUSAL_WORD, identity_word(board)) };
+            unsafe { nv_rs_bringup_note(pci, note::PHASE, 7) };
+            return true;
+        }
+        Retained::Ours(saved) => saved,
     };
     let expected = saved.sw_req[0];
     let confirmed = direct::restore(guard, &saved, |us| unsafe { nv_rs_os_busy_us(us) });
@@ -291,7 +396,11 @@ pub(crate) unsafe fn restore_locked(
     );
     // A state that could not be retired is put back rather than dropped: the card may still be
     // tuned, and only another attempt (a later teardown, or the next start) can retire it.
-    let kept = if confirmed { false } else { save(pci, &saved) };
+    let kept = if confirmed {
+        false
+    } else {
+        save(pci, board, &saved)
+    };
     unsafe {
         nv_rs_bringup_note(pci, note::RESTORE_EXPECTED, expected);
         nv_rs_bringup_note(pci, note::RESTORE_ACTUAL, actual);

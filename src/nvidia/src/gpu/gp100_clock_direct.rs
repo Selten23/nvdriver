@@ -57,7 +57,11 @@
 //! - **The rails must be this card's own.** Before the first write the move reads the card's
 //!   own boot rail pair (THERM VID PWM channel 1 period and duty, and the GPIO-VID code) and
 //!   refuses with [`Refusal::RailNotCaptured`], writing nothing, when it is not the pair
-//!   [`CORE_POINTS`] was captured at. The voltages below are one card's calibration applied by
+//!   [`CORE_POINTS`] was captured at. The GPIO-VID code is read twice: as the line registers are
+//!   *commanded* ([`vid_code`], the OUT bits) and as the seven pins *carry* it ([`sensed_vid_code`],
+//!   `LINE_IN`, the level the regulator sees); a card whose commands encode the captured pair
+//!   while a pin has not followed it is refused with the pair it is actually on. The voltages
+//!   below are one card's calibration applied by
 //!   the vendor's firmware and the PCI identity does not carry them: two other `10de:15f8`
 //!   rev a1 cards boot on a different pair, and on the higher one the table is about 25 mV
 //!   under that card's own value before any load (#674).
@@ -75,8 +79,10 @@
 //! - **Rollback is read, not intended.** [`restore`] is the only writer on the way out; the
 //!   kernel caller then reads the word back and DEBUG2
 //!   (`RESTORE_EXPECTED`/`RESTORE_ACTUAL`/`RESTORE_DEBUG2` notes).
-//! - **A rail and a rollback are confirmed before they are trusted.** No clock goes up until
-//!   both rails read back the pair the move wrote ([`Refusal::RailNotConfirmed`]), and
+//! - **A rail and a rollback are confirmed before they are trusted.** The PWM slave is read back
+//!   before the GPIO-VID master rises, so the move never enters the interval with the slave rail
+//!   below the master that the rise order exists to avoid; no clock goes up until both rails read
+//!   back the pair the move wrote ([`Refusal::RailNotConfirmed`]), and
 //!   [`restore`] returns whether the rollback is *confirmed*: the three loops at their saved
 //!   NDIV on DEBUG2 before any rail is lowered, then both rails back at their saved pair. A
 //!   refusal that follows a write is [`Outcome::RefusedAfterWrite`] with the state still to put
@@ -527,6 +533,22 @@ pub fn vid_code(lines: &[u32]) -> Option<u32> {
     Some(code)
 }
 
+/// The code the seven **pins** carry, out of the same line words [`vid_code`] reads the commanded
+/// level from: `LINE_IN` is the level the regulator sees, not the OUT bit the line register
+/// drives. None when a line is not a plain driven output, since then its `LINE_IN` field is not a
+/// level either.
+pub fn sensed_vid_code(lines: &[u32]) -> Option<u32> {
+    if lines.len() < VID_LINES.len() {
+        return None;
+    }
+    let mut code = 0;
+    for (bit, &line) in lines.iter().take(VID_LINES.len()).enumerate() {
+        vid_line_level(line)?;
+        code |= ((line & LINE_IN) >> 14) << bit;
+    }
+    Some(code)
+}
+
 /// `word` with the OUT bit set to `level`, every other field left as it was. None when the line
 /// is not a plain driven output ([`vid_line_level`]).
 pub const fn vid_line_word(word: u32, level: u32) -> Option<u32> {
@@ -636,24 +658,27 @@ fn confirm_ndiv<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
+/// The PWM channel-1 duty the register holds right now, with the trigger bit masked off: None
+/// when the read did not answer, which is not a duty either.
+#[inline]
+fn pwm_duty<R: RegisterIo>(regs: &mut R) -> Option<u32> {
+    let duty = rd(regs, CORE_PWM_DUTY);
+    (!is_bus_error(duty)).then_some(duty & PWM_DUTY_MASK)
+}
+
 /// The rail pair the registers stand for right now: the PWM duty, and the GPIO-VID code the
 /// seven **pins** carry — `LINE_IN`, the level the regulator sees, not the OUT bit the line
 /// register drives. A pin that did not follow the trigger is not the rail the move asked for,
 /// and a read that did not answer is not a confirmed one.
 fn read_rails<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
-    let duty = rd(regs, CORE_PWM_DUTY);
-    if is_bus_error(duty) {
-        return None;
+    let duty = pwm_duty(regs)?;
+    let mut lines = [0u32; VID_LINES.len()];
+    for (line, register) in lines.iter_mut().zip(VID_LINES) {
+        *line = rd(regs, register);
     }
-    let mut code = 0u32;
-    for (bit, register) in VID_LINES.iter().enumerate() {
-        let word = rd(regs, *register);
-        // A line that is not a plain driven output is not a level the regulator sees, and the
-        // read is not evidence of the pair.
-        vid_line_level(word)?;
-        code |= ((word & LINE_IN) >> 14) << bit;
-    }
-    Some((duty & PWM_DUTY_MASK, code))
+    // A line that is not a plain driven output is not a level the regulator sees, and the read
+    // is not evidence of the pair.
+    Some((duty, sensed_vid_code(&lines)?))
 }
 
 /// Puts a partly changed card back and says which of the two outcomes happened: [`Refusal`]
@@ -839,6 +864,11 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
     // per-card calibration to put in their place.
     let boot_duty = saved.pwm_duty & PWM_DUTY_MASK;
     let boot_vid_code = vid_code(&saved.vid_lines).unwrap_or(u32::MAX);
+    // The pair the gate admits is the pair the regulator *sees*, not only the pair the line
+    // registers are commanded to drive: `LINE_IN` is the level on the seven pins. A card whose
+    // commanded code is the captured one while a pin has not followed it would otherwise be
+    // admitted, have its rails written, and only be found out after the settling time.
+    let boot_sensed_code = sensed_vid_code(&saved.vid_lines).unwrap_or(u32::MAX);
     // `CORE_POINTS[0]` is the NDIV-32 point, i.e. the pair this table was captured at in
     // the board's own boot state (`boot_rail_pair_is_the_captured_boot_point` ties them).
     // A period other than the captured one changes what a duty stands for, so it is part
@@ -851,6 +881,15 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
         return Outcome::Refused(Refusal::RailNotCaptured {
             duty: boot_duty,
             vid_code: boot_vid_code,
+        });
+    }
+    if boot_sensed_code != boot_vid_code {
+        // The commands encode the captured pair but the pins do not carry it, so the pair the
+        // regulator is on is not the captured pair: refused with the pair it *is* on (the
+        // sensed code), which is what `RailNotCaptured` names.
+        return Outcome::Refused(Refusal::RailNotCaptured {
+            duty: boot_duty,
+            vid_code: boot_sensed_code,
         });
     }
     // Reported, not acted on: the word this card boots with under this driver carries
@@ -870,6 +909,22 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
     // below the VID rail on the way up.
     wr(regs, CORE_PWM_PERIOD, CORE_PWM_PERIOD_VALUE);
     wr(regs, CORE_PWM_DUTY, PWM_TRIGGER | point.duty as u32);
+    // The order is only an order if the slave took the value: a write that did not land would be
+    // followed by the GPIO-VID raise, i.e. exactly the interval with the PWM rail still at its
+    // boot value that this order exists to avoid. Read the slave back and put the saved words
+    // back before the master moves; the pair's own check after the settling time can end that
+    // interval, not prevent it.
+    if pwm_duty(regs) != Some(point.duty as u32)
+        || rd(regs, CORE_PWM_PERIOD) != CORE_PWM_PERIOD_VALUE
+    {
+        let (duty, vid_code) = read_rails(regs).unwrap_or((u32::MAX, u32::MAX));
+        return undo(
+            regs,
+            &saved,
+            &mut delay_us,
+            Refusal::RailNotConfirmed { duty, vid_code },
+        );
+    }
     for (&register, &line) in VID_LINES.iter().zip(&lines) {
         wr(regs, register, line);
     }
