@@ -42,6 +42,35 @@
 //! per clock domain (`rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz` — domain 0 min 810, max
 //! 2657 in GPC2CLK units, i.e. 405 MHz to 1328.5 MHz of GPC clock). That is the target; the
 //! NDIV that reaches it is this module's, not the PROM's.
+//!
+//! Publication gates, all enforced below rather than documented only:
+//!
+//! - **Opt-in.** Nothing here runs by itself. The kernel caller is behind the boolean module
+//!   parameter `gp100_core_clock` (default off, `0400`); with it off the function is not even
+//!   reached, and probe, devinit and a plain load write nothing to NAFLL.
+//! - **This board only.** [`Board::known`] matches the whole captured identity of the board
+//!   the numbers come from: PCI device id `0x15f8` *and* PCI revision `0xa1`
+//!   (`10de:15f8` rev a1 is the P100 the capture, the PROM dump and the live runs are from).
+//!   The full 16-bit device id is compared, not a class: a P104-100, a P100-PCIE-12GB
+//!   (`0x15f7`) or a future stepping gets [`Refusal::NotThisBoard`] and the previous
+//!   behaviour, with the identity it actually read in the refusal.
+//! - **The target is the board's own PROM or nothing.** The kernel side reads
+//!   `read_prom_gp100_gpc_max_khz` and refuses the move outright when the PROM answers
+//!   nothing; there is no hard-coded fallback target. [`GPC_TOP_KHZ`] is this board's
+//!   documented 1328.5 MHz and is what the kernel-side default equals, but a board whose
+//!   PROM cannot be read is left alone.
+//! - **Only the NDIV field is written.** [`request_word`] preserves every other bit of the
+//!   request word that is read back, and [`Applied::word_untouched`] reports when those bits
+//!   differ from [`NAFLL_SW_REQ_INVARIANT`] instead of forcing them.
+//! - **Rollback is read, not intended.** [`restore`] is the only writer on the way out; the
+//!   kernel caller then reads the word back and DEBUG2
+//!   (`RESTORE_EXPECTED`/`RESTORE_ACTUAL`/`RESTORE_DEBUG2` notes).
+//!
+//! Three things are *not* verified by the capture that produced these numbers, and the
+//! opt-in stays off by default until they are: the meaning of the request-word bits outside
+//! NDIV (`0x0020_000c` here against the stock `0x00f0_0004`), the rail voltage at the very
+//! top point (the capture's last measured rail pair is NDIV 105, not 106), and the
+//! thermal/energy licence of 1325 MHz under long load. See the report for each.
 
 use super::registers::RegisterIo;
 
@@ -49,6 +78,51 @@ use super::registers::RegisterIo;
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
 /// Expected `NV_PMC_BOOT_0` on a GP100 (`Tesla P100`), as the stock capture read it.
 pub const BOOT0_GP100: u32 = 0x1300_00a1;
+/// The chip identity of `NV_PMC_BOOT_0` with the revision nibbles cleared (`0x1300_00a1` with
+/// `a` and `1` cleared). The PN8 satellite window carries the same chip as the host register,
+/// so a caller that could not read the host copy matches this one and is asked for the PCI
+/// revision separately; it is not a revision reading of its own.
+pub const BOOT0_GP100_SATELLITE: u32 = 0x1300_0000;
+/// PCI device id of the board these numbers were measured on: `10de:15f8`
+/// (`Tesla P100 PCIe 16GB`; the captured PROM's own `PCIR` structure says 0x15f8 too).
+pub const BOARD_DEVICE_P100: u16 = 0x15f8;
+/// PCI revision of that board (`lspci`: `GP100GL [Tesla P100 PCIe 16GB] (rev a1)`).
+pub const BOARD_REVISION_P100: u8 = 0xa1;
+/// The byte BAR0 `0x8_8008` carries for it (PCI configuration word 8, revision in the low
+/// byte). Read back as a whole word, the low byte is the revision.
+pub const BOARD_REVISION_WORD_MASK: u32 = 0x0000_00ff;
+
+/// The chip revision nibbles of a host `NV_PMC_BOOT_0`: major in 7:4, minor in 3:0 — the same
+/// byte PCI configuration word 8 carries. `0x1300_00a1` gives `0xa1`.
+pub const fn chip_revision(boot0: u32) -> u8 {
+    (((boot0 >> 4) & 0x0f) as u8) << 4 | (boot0 & 0x0f) as u8
+}
+/// BAR0 mirror of PCI configuration word 8; its low byte is the PCI revision. Already read
+/// by `adapter_start`'s `PCI_CLASS_REGISTER` (`0x8_8008`).
+pub const PCI_REVISION_REGISTER: u32 = 0x0008_8008;
+
+/// PCI identity of the board an apply is about to touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Board {
+    /// Full 16-bit PCI device id (`0x15f8` on this stand).
+    pub device: u16,
+    /// PCI revision from configuration word 8 (`0xa1` on this stand).
+    pub revision: u8,
+}
+
+impl Board {
+    /// The `(device, revision)` pair the numbers in this module were captured on.
+    pub const P100: Self = Self {
+        device: BOARD_DEVICE_P100,
+        revision: BOARD_REVISION_P100,
+    };
+
+    /// Whether this is that board: the 16-bit device id and the revision both equal. Not a
+    /// class, not a prefix: a P100-PCIE-12GB (`0x15f7`) or another stepping is refused.
+    pub const fn known(self) -> bool {
+        self.device == BOARD_DEVICE_P100 && self.revision == BOARD_REVISION_P100
+    }
+}
 
 /// One NAFLL domain of the board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +272,8 @@ pub const LINE_KEEP: u32 = !LINE_OUT;
 pub enum Refusal {
     /// `NV_PMC_BOOT_0` is not a GP100.
     NotGp100(u32),
+    /// The PCI identity is not the board these numbers were measured on.
+    NotThisBoard { device: u16, revision: u8 },
     /// The target clock is not above the loop's present NDIV (never lower a card).
     NotAbove,
     /// A NAFLL block did not answer, or its CTRL bit 0 is clear.
@@ -218,6 +294,7 @@ impl Refusal {
         match self {
             Self::NotGp100(_) => 1,
             Self::NotAbove => 2,
+            Self::NotThisBoard { .. } => 8,
             Self::NotReady { .. } => 3,
             Self::WriteRefused { .. } => 4,
             Self::LoopIgnored { .. } => 5,
@@ -245,6 +322,8 @@ impl Refusal {
             | Self::WriteRefused { got: word, .. } => word,
             Self::LoopIgnored { ndiv, .. } => ndiv as u32,
             Self::VidLineNotPlain { word, .. } => word,
+            // The identity it actually read: device in the low 16 bits, revision above.
+            Self::NotThisBoard { device, revision } => device as u32 | (revision as u32) << 16,
             _ => 0,
         }
     }
@@ -527,18 +606,28 @@ pub fn restore<R: RegisterIo>(regs: &mut R, saved: &Saved) {
 /// Raises this board's GPC (and the two fabric domains the stock driver raised with it) to
 /// `target_khz`, with the measured rail pairs, and checks that the loops followed.
 ///
-/// `target_khz` is the board's own P0 maximum unless a caller overrides it; it is clamped to
-/// [`NAFLL_NDIV_MAX`]. A refusal leaves nothing changed (a rail pair already written is put back
-/// by [`restore`]).
+/// `board` is the identity of the card about to be touched and must be [`Board::known`]; a
+/// card that is not the captured one is refused before anything is read or written. `boot0`
+/// is its `NV_PMC_BOOT_0` (either the host register or the PN8 mirror). `target_khz` is the
+/// board's own P0 maximum, read from its PROM by the caller; it is clamped to
+/// [`NAFLL_NDIV_MAX`]. A refusal leaves nothing changed (a rail pair already written is put
+/// back by [`restore`]).
 #[inline(never)]
 pub fn apply<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
+    board: Board,
     boot0: u32,
     target_khz: u32,
     mut delay_us: D,
 ) -> Outcome {
-    if boot0 != BOOT0_GP100 {
+    if !matches!(boot0, BOOT0_GP100 | BOOT0_GP100_SATELLITE) {
         return Outcome::Refused(Refusal::NotGp100(boot0));
+    }
+    if !board.known() {
+        return Outcome::Refused(Refusal::NotThisBoard {
+            device: board.device,
+            revision: board.revision,
+        });
     }
     let Some(target_ndiv) = ndiv_for_khz(target_khz) else {
         return Outcome::Refused(Refusal::BadTarget);

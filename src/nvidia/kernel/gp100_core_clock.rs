@@ -1,20 +1,38 @@
 //! The opt-in direct GP100 core clock: apply `gp100_clock_direct` when the GPU is up, keep the
 //! saved registers per device for the length of one runtime start, and put them back after it.
 //!
-//! Module parameters (both `0400`, both default off — a plain load keeps the boot clocks):
-//! - `gp100_core_clock` (bool): run the move;
-//! - `gp100_core_clock_mhz` (uint, `0` = the board's own PROM P0 maximum): only ever *lowers*
-//!   the target below that maximum, never raises it above.
+//! Module parameter (one, `0400`, default off — a plain load keeps the boot clocks):
+//! `gp100_core_clock` (bool) runs the move. There is deliberately no target parameter: the
+//! target is this board's own PROM P0 maximum (`read_prom_gp100_gpc_max_khz`) and nothing else,
+//! so no load can ask for a clock the board's own VBIOS does not name.
+//!
+//! Four gates, all decided here or in `gp100_clock_direct`, so the move cannot happen on the
+//! wrong card or from a number that is not the card's own:
+//!
+//! - opt-in: with `gp100_core_clock=0` [`apply`] returns on its first line and nothing in the
+//!   clock area is read or written, at probe, at devinit and on a plain load alike;
+//! - identity: the card's PCI device id (`device()`) and PCI revision (BAR0 mirror of
+//!   configuration word 8, `direct::PCI_REVISION_REGISTER`) must be the pair the captured
+//!   numbers came from — `10de:15f8`, rev `0xa1`; anything else is refused with the identity
+//!   it read, before a single register of the clock area is touched;
+//! - target: the PROM must answer. [`target_khz`] returns `None` when
+//!   `read_prom_gp100_gpc_max_khz` finds no BIT `'P'` v2 P0 record, and the move is refused
+//!   with `direct::Refusal::BadTarget`; the hard-coded `GPC_TOP_KHZ` is never used as a
+//!   fallback target;
+//! - rollback: `gp100_clock_direct::restore` is the only writer on the way out, and the word
+//!   it put back plus the NDIV the loop is at are read afterwards into the
+//!   `RESTORE_EXPECTED`/`RESTORE_ACTUAL`/`RESTORE_DEBUG2` notes.
 //!
 //! Where it runs: next to `adapter_start::tune_gp100_hbm`, on the GP100 paths that own the
 //! register lock after Devinit and before the ACR/FECS bring-up, and back next to
-//! `restore_gp100_hbm_after_runtime` when that runtime ends. `gp100_clock_direct::restore` is
-//! the only writer on the way out, so a refused move and a teardown restore are the same code.
+//! `restore_gp100_hbm_after_runtime` when that runtime ends.
 //!
 //! Nothing here is invented: the target is BIT `'P'` v2 P0 of this board's PROM, the NDIV step
 //! and the rail pairs are the stock driver's own registers on this board, and the loop is
 //! confirmed against DEBUG2 (which the firmware updates) rather than against the word just
-//! written.
+//! written. Three things are *not* verified, which is why the gate stays off by default: the
+//! meaning of the request-word bits outside NDIV, the rail voltage at the very top point, and
+//! the thermal/energy licence of the clock under long load (report `publish-gp100-clock-*`).
 
 use crate::gpu::{GpuLease, LockedGpuRegisters};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -35,16 +53,16 @@ mod note {
     pub const REFUSAL: u32 = 0x4c47_0431;
     /// The register the refusal names.
     pub const REFUSAL_REGISTER: u32 = 0x4c47_0432;
-    /// The word the refusal read, or the NDIV the loop stuck at (for `LoopIgnored`).
+    /// The word the refusal read, or the NDIV the loop stuck at (for `LoopIgnored`); for
+    /// `NotThisBoard` the identity that was read instead (device | revision << 16).
     pub const REFUSAL_WORD: u32 = 0x4c47_0433;
-    /// The target clock in kHz.
+    /// The target clock in kHz, from the board's PROM (never a fallback constant).
     pub const TARGET_KHZ: u32 = 0x4c47_0434;
     /// `from_ndiv << 16 | to_ndiv`.
     pub const NDIV: u32 = 0x4c47_0435;
     /// `duty << 16 | vid_code`.
     pub const RAILS: u32 = 0x4c47_0436;
-    /// 0 the target came from the PROM, 1 from the parameter; bit 8 the word lacked the
-    /// invariant the capture found.
+    /// 0 the target came from the PROM; bit 8 the word lacked the invariant the capture found.
     pub const SOURCE: u32 = 0x4c47_0437;
     /// The saved GPC request word the restore put back.
     pub const RESTORE_EXPECTED: u32 = 0x4c47_0438;
@@ -57,9 +75,9 @@ mod note {
 
 unsafe extern "C" {
     fn nv_rs_gp100_core_clock() -> bool;
-    fn nv_rs_gp100_core_clock_mhz() -> u32;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
 }
 
 struct Slot {
@@ -137,42 +155,60 @@ fn take(pci: *mut core::ffi::c_void) -> Option<direct::Saved> {
     None
 }
 
-/// The target for this device: the parameter in kHz when given, otherwise the board's own PROM
-/// P0 maximum, never above that maximum when the PROM answered.
-fn target_khz(guard: &mut LockedGpuRegisters) -> (u32, u32) {
-    let prom = nv_rs_core::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(|offset| {
-        guard.read(offset as u32).unwrap_or(u32::MAX)
-    });
-    let parameter = unsafe { nv_rs_gp100_core_clock_mhz() };
-    let (mut target, source) = if parameter != 0 {
-        (parameter.saturating_mul(1_000), 1)
-    } else {
-        (direct::GPC_TOP_KHZ, 0)
-    };
-    if let Some(max) = prom {
-        if target > max {
-            target = max;
-        }
+/// The identity of the card behind `pci`, as the gate needs it: the full 16-bit PCI device id
+/// and the PCI revision from BAR0 `0x8_8008` (low byte; the same mirror `adapter_start`'s
+/// `PCI_CLASS_REGISTER` reads). A word that cannot be read, or reads as a bus error, is not a
+/// revision and the identity is refused.
+fn board_of(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters) -> direct::Board {
+    let device = unsafe { nv_rs_pci_gpu_id(pci) };
+    let revision_word = guard.read(direct::PCI_REVISION_REGISTER).unwrap_or(u32::MAX);
+    direct::Board {
+        device: (device & 0xffff) as u16,
+        revision: (revision_word & direct::BOARD_REVISION_WORD_MASK) as u8,
     }
-    (target, source)
 }
+
+/// The target for this board in kHz: its own PROM P0 maximum, or None when the PROM does not
+/// answer (then no clock is touched and the refusal is noted). Nothing is clamped here: the
+/// value is what the VBIOS says, and  maps and bounds it itself.
+fn target_khz(guard: &mut LockedGpuRegisters) -> Option<u32> {
+    nv_rs_core::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(|offset| {
+        guard.read(offset as u32).unwrap_or(u32::MAX)
+    })
+}
+
+/// The reference parameters of the board this module's numbers were captured on: `10de:15f8`
+/// rev `a1`, the P100 at `0000:02:00.0` of the stand.
+pub const BOARD: direct::Board = direct::Board::P100;
 
 /// Applies the opt-in move for `pci` under the caller's register lock. Never fails a start: a
 /// refusal is noted and the boot clocks stay.
 ///
 /// # Safety
 /// The caller holds the RM API lock and the device's register lock, as `tune_gp100_hbm` does.
-pub(crate) unsafe fn apply(
-    pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-) {
+pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters) {
     if !unsafe { nv_rs_gp100_core_clock() } {
         return;
     }
-    let (target, source) = target_khz(guard);
+    let board = board_of(pci, guard);
+    let boot0 = guard
+        .read(direct::PMC_BOOT_0)
+        .unwrap_or(direct::BOOT0_GP100_SATELLITE);
+    let target = target_khz(guard).unwrap_or(0);
     unsafe { nv_rs_bringup_note(pci, note::TARGET_KHZ, target) };
-    let boot0 = guard.read(direct::PMC_BOOT_0).unwrap_or(u32::MAX);
-    let outcome = direct::apply(guard, boot0, target, |us| unsafe { nv_rs_os_busy_us(us) });
+    if target == 0 {
+        // The board's PROM named no P0 maximum: refuse rather than fall back to a constant.
+        unsafe {
+            nv_rs_bringup_note(pci, note::REFUSAL, direct::Refusal::BadTarget.code());
+            nv_rs_bringup_note(pci, note::REFUSAL_REGISTER, 0);
+            nv_rs_bringup_note(pci, note::REFUSAL_WORD, 0);
+            nv_rs_bringup_note(pci, note::PHASE, 0);
+        }
+        return;
+    }
+    let outcome = direct::apply(guard, board, boot0, target, |us| unsafe {
+        nv_rs_os_busy_us(us)
+    });
     match outcome {
         direct::Outcome::Applied { saved, applied } => {
             if !save(pci, &saved) {
@@ -183,17 +219,22 @@ pub(crate) unsafe fn apply(
                 return;
             }
             unsafe {
-                nv_rs_bringup_note(pci, note::NDIV, u32::from(applied.from_ndiv) << 16
-                    | u32::from(applied.to_ndiv));
+                nv_rs_bringup_note(
+                    pci,
+                    note::NDIV,
+                    u32::from(applied.from_ndiv) << 16 | u32::from(applied.to_ndiv),
+                );
                 nv_rs_bringup_note(
                     pci,
                     note::RAILS,
                     u32::from(applied.duty) << 16 | u32::from(applied.vid_code),
                 );
+                // Source 0: always the PROM. Bit 8: the request word differed from the
+                // captured invariant outside NDIV (reported, never forced).
                 nv_rs_bringup_note(
                     pci,
                     note::SOURCE,
-                    source | (u32::from(applied.word_untouched) << 8),
+                    u32::from(applied.word_untouched) << 8,
                 );
                 nv_rs_bringup_note(pci, note::PHASE, 1);
             }

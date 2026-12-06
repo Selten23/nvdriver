@@ -269,14 +269,15 @@ static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+/* The GP100 direct core clock has exactly one parameter and no target value: the target is
+ * the card's own VBIOS BIT 'P' v2 P0 maximum, read at apply time by the kernel-side module
+ * (nv_rs_core::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz). A card whose PROM does not
+ * answer, or whose PCI device id/revision is not the captured 10de:15f8 rev a1, is left at
+ * its boot clocks. See src/nvidia/kernel/gp100_core_clock.rs. */
 static bool gp100_core_clock = false;
 module_param(gp100_core_clock, bool, 0400);
-MODULE_PARM_DESC(gp100_core_clock, "Opt-in direct GP100 (Tesla P100) GPC clock: set the AVFS NAFLL request words and the core rails to this board's own captured top point (default off; restored on teardown)");
+MODULE_PARM_DESC(gp100_core_clock, "Opt-in direct GP100 (Tesla P100 10de:15f8 rev a1) GPC clock: set the AVFS NAFLL request words and the core rails to this board's own PROM P0 maximum (default off; restored on teardown)");
 bool nv_rs_gp100_core_clock(void) { return READ_ONCE(gp100_core_clock); }
-static unsigned int gp100_core_clock_mhz = 0;
-module_param(gp100_core_clock_mhz, uint, 0400);
-MODULE_PARM_DESC(gp100_core_clock_mhz, "GPC clock target in MHz for gp100_core_clock (0 = the board's own PROM BIT P P0 maximum; never above it)");
-u32 nv_rs_gp100_core_clock_mhz(void) { return READ_ONCE(gp100_core_clock_mhz); }
 static char p100_hbm_ndiv_map[256] = "";
 module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");

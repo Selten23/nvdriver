@@ -6,6 +6,21 @@ extern crate std;
 use super::*;
 use nv_rs_abi::NvStatus;
 
+/// The board every capture in this module was taken on: `10de:15f8` rev a1.
+const BOARD: Board = Board::P100;
+
+/// A different P100 stepping, for the identity refusal.
+const BOARD_OTHER_REVISION: Board = Board {
+    device: BOARD_DEVICE_P100,
+    revision: 0xa2,
+};
+
+/// A different board (P100-PCIE-12GB carries `0x15f7`).
+const BOARD_OTHER_DEVICE: Board = Board {
+    device: 0x15f7,
+    revision: BOARD_REVISION_P100,
+};
+
 /// One register file standing in for the GPU, plus whether the loops follow a write and whether
 /// the GPIO pins follow the line registers.
 struct Model {
@@ -303,7 +318,7 @@ fn masked(offset: u32, value: u32) -> u32 {
 fn apply_raises_the_three_loops_and_both_rails_to_the_captured_top() {
     let mut model = Model::new(&captured_boot_state());
     let polls = core::cell::Cell::new(0u32);
-    let outcome = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {
         polls.set(polls.get() + 1)
     });
     let Outcome::Applied { applied, .. } = outcome else {
@@ -345,7 +360,7 @@ fn apply_restores_everything_when_the_loop_ignores_the_write() {
     // The GP104 failure mode: the word takes the write, the loop does not move.
     let mut model = Model::new(&captured_boot_state());
     model.loop_follows = false;
-    let outcome = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
     assert!(matches!(
         outcome,
         Outcome::Refused(Refusal::LoopIgnored { block, .. }) if block == 0x13_6e00
@@ -368,7 +383,7 @@ fn apply_refuses_anything_but_a_gp100_and_never_lowers() {
     let mut model = Model::new(&captured_boot_state());
     let writes = model.writes;
     assert_eq!(
-        apply(&mut model, 0x1340_00a1, GPC_TOP_KHZ, |_| {}),
+        apply(&mut model, BOARD, 0x1340_00a1, GPC_TOP_KHZ, |_| {}),
         Outcome::Refused(Refusal::NotGp100(0x1340_00a1))
     );
     assert_eq!(model.writes, writes);
@@ -376,10 +391,57 @@ fn apply_refuses_anything_but_a_gp100_and_never_lowers() {
     let mut top = Model::new(&captured_top_state());
     let writes = top.writes;
     assert_eq!(
-        apply(&mut top, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        apply(&mut top, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
         Outcome::Refused(Refusal::NotAbove)
     );
     assert_eq!(top.writes, writes);
+}
+
+#[test]
+fn the_board_identity_is_the_captured_device_and_revision() {
+    assert_eq!(Board::P100.device, 0x15f8);
+    assert_eq!(Board::P100.revision, 0xa1);
+    assert!(Board::P100.known());
+    assert!(!BOARD_OTHER_REVISION.known());
+    assert!(!BOARD_OTHER_DEVICE.known());
+    // The host boot0 carries the same revision in its nibbles (major 7:4, minor 3:0), and on
+    // this part the composition lands on the low byte exactly, so the PCI revision and the chip
+    // revision are one reading here.
+    assert_eq!(chip_revision(BOOT0_GP100), BOARD_REVISION_P100);
+    assert_eq!(BOOT0_GP100 & 0xff, BOARD_REVISION_P100 as u32);
+    assert_eq!(chip_revision(0x1300_00a2), 0xa2);
+    assert_eq!(chip_revision(0x1300_00b0), 0xb0);
+    // The satellite window drops those nibbles: it is the same chip, not a revision reading,
+    // and it must therefore never be the source of the identity gate.
+    assert_eq!(chip_revision(BOOT0_GP100_SATELLITE), 0);
+    assert_ne!(BOOT0_GP100_SATELLITE, BOOT0_GP100);
+}
+
+#[test]
+fn apply_refuses_another_board_before_reading_or_writing() {
+    for board in [BOARD_OTHER_REVISION, BOARD_OTHER_DEVICE] {
+        let mut model = Model::new(&captured_boot_state());
+        let writes = model.writes;
+        assert_eq!(
+            apply(&mut model, board, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+            Outcome::Refused(Refusal::NotThisBoard {
+                device: board.device,
+                revision: board.revision
+            })
+        );
+        // Nothing was touched: not one write, and the request word is where the boot left it.
+        assert_eq!(model.writes, writes);
+        assert_eq!(model.raw(0x13_2a58), 0x00f0_0204);
+        assert_eq!(model.raw(0xd614), 0x7000);
+    }
+    // The refusal says which identity it read, and carries its own code.
+    let refusal = Refusal::NotThisBoard {
+        device: 0x15f7,
+        revision: 0xa1,
+    };
+    assert_eq!(refusal.code(), 8);
+    assert_eq!(refusal.register(), 0);
+    assert_eq!(refusal.word(), 0x00a1_15f7);
 }
 
 #[test]
@@ -393,7 +455,7 @@ fn apply_refuses_a_loop_that_is_not_up() {
     let mut model = Model::new(&state);
     let writes = model.writes;
     assert_eq!(
-        apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
         Outcome::Refused(Refusal::NotReady {
             block: 0x13_2a00,
             word: 0
@@ -413,7 +475,7 @@ fn apply_refuses_a_line_that_is_not_a_plain_output() {
     let mut model = Model::new(&state);
     let writes = model.writes;
     assert_eq!(
-        apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
+        apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {}),
         Outcome::Refused(Refusal::VidLineNotPlain {
             register: 0xd614,
             word: 0xf000
@@ -431,7 +493,8 @@ fn apply_reports_a_request_word_that_lacks_the_captured_invariant() {
         }
     }
     let mut model = Model::new(&state);
-    let Outcome::Applied { applied, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
+    let Outcome::Applied { applied, .. } =
+        apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
     else {
         panic!("apply refused");
     };
@@ -442,7 +505,8 @@ fn apply_reports_a_request_word_that_lacks_the_captured_invariant() {
 #[test]
 fn restore_puts_the_captured_boot_state_back() {
     let mut model = Model::new(&captured_boot_state());
-    let Outcome::Applied { saved, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}) else {
+    let Outcome::Applied { saved, .. } = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
+    else {
         panic!("apply refused");
     };
     restore(&mut model, &saved);
@@ -465,7 +529,8 @@ fn restore_puts_the_captured_boot_state_back() {
 fn a_stubborn_pin_gets_the_gpio_trigger() {
     let mut model = Model::new(&captured_boot_state());
     model.pins_follow = false;
-    let Outcome::Applied { saved, .. } = apply(&mut model, BOOT0_GP100, GPC_TOP_KHZ, |_| {}) else {
+    let Outcome::Applied { saved, .. } = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
+    else {
         panic!("apply refused");
     };
     assert_eq!(model.raw(VID_TRIGGER), 1);
