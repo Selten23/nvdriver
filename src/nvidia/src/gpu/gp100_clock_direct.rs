@@ -54,6 +54,13 @@
 //!   The full 16-bit device id is compared, not a class: a P104-100, a P100-PCIE-12GB
 //!   (`0x15f7`) or a future stepping gets [`Refusal::NotThisBoard`] and the previous
 //!   behaviour, with the identity it actually read in the refusal.
+//! - **The rails must be this card's own.** Before the first write the move reads the card's
+//!   own boot rail pair (THERM VID PWM channel 1 period and duty, and the GPIO-VID code) and
+//!   refuses with [`Refusal::RailNotCaptured`], writing nothing, when it is not the pair
+//!   [`CORE_POINTS`] was captured at. The voltages below are one card's calibration applied by
+//!   the vendor's firmware and the PCI identity does not carry them: two other `10de:15f8`
+//!   rev a1 cards boot on a different pair, and on the higher one the table is about 25 mV
+//!   under that card's own value before any load (#674).
 //! - **The target is the board's own PROM or nothing.** The kernel side reads
 //!   `read_prom_gp100_gpc_max_khz` and refuses the move outright when the PROM answers
 //!   nothing; there is no hard-coded fallback target. [`GPC_TOP_KHZ`] is this board's
@@ -296,6 +303,8 @@ pub enum Refusal {
     NotGp100(u32),
     /// The PCI identity is not the board these numbers were measured on.
     NotThisBoard { device: u16, revision: u8 },
+    /// The card's own boot rail pair is not the pair `CORE_POINTS` was captured at.
+    RailNotCaptured { duty: u32, vid_code: u32 },
     /// The target clock is not above the loop's present NDIV (never lower a card).
     NotAbove,
     /// A NAFLL block did not answer, or its CTRL bit 0 is clear.
@@ -317,6 +326,7 @@ impl Refusal {
             Self::NotGp100(_) => 1,
             Self::NotAbove => 2,
             Self::NotThisBoard { .. } => 8,
+            Self::RailNotCaptured { .. } => 9,
             Self::NotReady { .. } => 3,
             Self::WriteRefused { .. } => 4,
             Self::LoopIgnored { .. } => 5,
@@ -332,6 +342,7 @@ impl Refusal {
             | Self::WriteRefused { block, .. }
             | Self::LoopIgnored { block, .. } => block,
             Self::VidLineNotPlain { register, .. } => register,
+            Self::RailNotCaptured { .. } => CORE_PWM_DUTY,
             _ => 0,
         }
     }
@@ -346,6 +357,8 @@ impl Refusal {
             Self::VidLineNotPlain { word, .. } => word,
             // The identity it actually read: device in the low 16 bits, revision above.
             Self::NotThisBoard { device, revision } => device as u32 | (revision as u32) << 16,
+            // The pair it actually read: duty in the low 16 bits, GPIO-VID code above.
+            Self::RailNotCaptured { duty, vid_code } => duty | vid_code << 16,
             _ => 0,
         }
     }
@@ -701,6 +714,30 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
                 word: *line,
             });
         }
+    }
+    // This card's own boot rail pair, read before the first write. The rail values in
+    // `CORE_POINTS` are one card's calibration, not the board model's: two other
+    // P100-PCIE-16GB of the same device id *and* revision (`10de:15f8` rev a1) boot on a
+    // different pair (PWM channel-1 duty 62 and 67 against this card's 66), so on those
+    // cards this table sits about 25 mV under that card's own top-point value before any
+    // load. A card whose boot pair is not this table's is refused here with nothing
+    // written: the move may not run on rails this driver never captured, and it has no
+    // per-card calibration to put in their place.
+    let boot_duty = saved.pwm_duty & PWM_DUTY_MASK;
+    let boot_vid_code = vid_code(&saved.vid_lines).unwrap_or(u32::MAX);
+    // `CORE_POINTS[0]` is the NDIV-32 point, i.e. the pair this table was captured at in
+    // the board's own boot state (`boot_rail_pair_is_the_captured_boot_point` ties them).
+    // A period other than the captured one changes what a duty stands for, so it is part
+    // of the same identity.
+    let boot_point = CORE_POINTS[0];
+    if saved.pwm_period != CORE_PWM_PERIOD_VALUE
+        || boot_duty != boot_point.duty as u32
+        || boot_vid_code != boot_point.vid_code as u32
+    {
+        return Outcome::Refused(Refusal::RailNotCaptured {
+            duty: boot_duty,
+            vid_code: boot_vid_code,
+        });
     }
     // Reported, not acted on: the word this card boots with under this driver carries
     // `0x0020_000c` outside NDIV (the live runs read `0x0020_020c` before the move, `gpc_raw`

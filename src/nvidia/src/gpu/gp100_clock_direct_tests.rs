@@ -352,6 +352,30 @@ fn a_refusal_names_a_code_and_the_register_it_stopped_at() {
     );
     assert_eq!(Refusal::NotAbove.register(), 0);
     assert_eq!(Refusal::BadTarget.code(), 7);
+    assert_eq!(
+        Refusal::RailNotCaptured {
+            duty: 62,
+            vid_code: 78
+        }
+        .code(),
+        9
+    );
+    assert_eq!(
+        Refusal::RailNotCaptured {
+            duty: 62,
+            vid_code: 78
+        }
+        .register(),
+        CORE_PWM_DUTY
+    );
+    assert_eq!(
+        Refusal::RailNotCaptured {
+            duty: 62,
+            vid_code: 78
+        }
+        .word(),
+        62 | 78 << 16
+    );
 }
 
 /// A duty register keeps the trigger bit of the last write pending, so a compare masks it.
@@ -360,6 +384,66 @@ fn masked(offset: u32, value: u32) -> u32 {
         value & PWM_DUTY_MASK
     } else {
         value
+    }
+}
+
+/// The table's first point is the pair this board's own boot sample carries. `apply`'s rail
+/// guard compares a live card against it, so the two must not drift: this test moves if either
+/// `CORE_POINTS[0]` or the captured boot state does.
+#[test]
+fn boot_rail_pair_is_the_captured_boot_point() {
+    let boot = captured_boot_state();
+    let value_of = |register: u32| {
+        boot.iter()
+            .find(|(offset, _)| *offset == register)
+            .map(|(_, value)| *value)
+            .unwrap()
+    };
+    let duty = value_of(CORE_PWM_DUTY) & PWM_DUTY_MASK;
+    let lines: std::vec::Vec<u32> = VID_LINES
+        .iter()
+        .map(|&register| value_of(register))
+        .collect();
+    assert_eq!(value_of(CORE_PWM_PERIOD), CORE_PWM_PERIOD_VALUE);
+    assert_eq!(duty, CORE_POINTS[0].duty as u32);
+    assert_eq!(vid_code(&lines), Some(CORE_POINTS[0].vid_code as u32));
+    assert_eq!(CORE_POINTS[0].ndiv, NAFLL_NDIV_MIN);
+}
+
+/// A sibling `10de:15f8` rev a1 card that boots on a different rail pair is refused before
+/// anything is written: the voltages in `CORE_POINTS` are this card's calibration, and the
+/// driver has no per-card one to put in their place.
+#[test]
+fn apply_refuses_a_board_whose_boot_rail_is_not_the_captured_pair() {
+    let changed = |register: u32, value: u32| {
+        let mut state = captured_boot_state();
+        for entry in state.iter_mut() {
+            if entry.0 == register {
+                entry.1 = value;
+            }
+        }
+        state
+    };
+    // The two boot rails dcr000 measured on other cards of the same id and revision, one
+    // GPIO-VID line flipped (code 79 -> 15), and another PWM period.
+    let cases = [
+        changed(CORE_PWM_DUTY, 0x3e),
+        changed(CORE_PWM_DUTY, 0x43),
+        changed(VID_LINES[6], 0x2000),
+        changed(CORE_PWM_PERIOD, 0x0000_00a1),
+    ];
+    for state in cases {
+        let mut model = Model::new(&state);
+        let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+        assert!(
+            matches!(outcome, Outcome::Refused(Refusal::RailNotCaptured { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(model.writes, 0, "the guard must run before the first write");
+        // The three loops are still at the words this card booted with.
+        assert_eq!(model.raw(0x13_2a58), 0x00f0_0204);
+        assert_eq!(model.raw(0x13_6458), 0x00f0_03d4);
+        assert_eq!(model.raw(0x13_6e58), 0x00f0_0424);
     }
 }
 
