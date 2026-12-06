@@ -72,7 +72,7 @@ struct pci_driver {const char *name;};
 struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;unsigned short device;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, exclusive_bar0;
 int command_read_error, device_status_read_error;
 u16 device_status;

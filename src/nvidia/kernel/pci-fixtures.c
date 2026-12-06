@@ -4,7 +4,7 @@
 static struct pci_driver own={"nvidia_rs"},other={"nvidia"};
 static unsigned int checks;
 #define CHECK(v) do{assert(v);checks++;}while(0)
-static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
+static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.device=0x1b87;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
@@ -33,6 +33,7 @@ int main(void){
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
  CHECK(mmio_reads==0&&mmio_writes==0);
+ CHECK(nv_rs_pci_device_id(lease)==0x1b87);CHECK(nv_rs_pci_device_id(NULL)==0);
  CHECK(nv_rs_pci_bar0_info(lease,NULL,&physical,&extent)==-EINVAL);
  CHECK(nv_rs_pci_bar0_info(NULL,&mapped,&physical,&extent)==-EINVAL);
  p.disconnected=true;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.disconnected=false;
