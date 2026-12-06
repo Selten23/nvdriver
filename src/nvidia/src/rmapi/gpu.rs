@@ -2509,6 +2509,88 @@ impl FbGeometry {
         }
     }
 
+    /// Per-chip fallback geometry for the pre-GSP Pascal chips whose probe result is missing
+    /// (the BAR0 read of [`Self::REGISTERS`] has not run or reported a PRI error). This is a
+    /// **fallback only**: it is consulted from [`fb_info_entry`] through [`chip_geo`], never
+    /// instead of a live probe. `None` for the fields no source documents (see the table in
+    /// [`self::fb_geometry_fallback`]); `None` for the whole row on every other chip, where the
+    /// former GV100-shaped reply is kept.
+    const fn chip_fallback(boot0: u32) -> Option<Self> {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let implementation = (boot0 >> 20) & 0xf;
+        match (arch, implementation) {
+            // GP100, Tesla P100 PCIe 16 GB: our own 580.178.04 measurement of both cards
+            // (stage3h control log, see `gp100_fb_info_overrides`); HBM2 4096-bit and 4 MiB L2
+            // over 16 LTCs / 32 LTS are the same numbers gp100_fb_info_overrides answers.
+            (0x130, 0) => Some(Self {
+                bus_width: 0x1000,
+                ram_type: 0x0f,
+                fbp_count: 0,
+                fbp_mask: 0xff,
+                l2_cache_bytes: 0x40_0000,
+                ltc_count: 16,
+                lts_count: 32,
+            }),
+            // GP102, GTX 1080 Ti: the measurement of issue #631 (352-bit GDDR5X, 2.75 MiB L2,
+            // 11 LTCs x 4 slices = 44 LTS); the same card's public specification is 352-bit and
+            // 2816 KB L2 (GeForce 10 series product table, L2 cache / bus width columns).
+            (0x130, 2) => Some(Self {
+                bus_width: 352,
+                ram_type: 0x10,
+                fbp_count: 6,
+                fbp_mask: 0x3f,
+                l2_cache_bytes: 2_883_584,
+                ltc_count: 11,
+                lts_count: 44,
+            }),
+            // GP104, GeForce GTX 1080: 256-bit GDDR5X, 2048 KB L2, 20 LTCs (20 SMs) x 2 LTS.
+            // Source: GeForce 10 series product table (L2 cache, bus width, SM count).
+            (0x130, 4) => Some(Self {
+                bus_width: 256,
+                ram_type: 0x10,
+                fbp_count: 4,
+                fbp_mask: 0x0f,
+                l2_cache_bytes: 2_097_152,
+                ltc_count: 20,
+                lts_count: 40,
+            }),
+            // GP106, GeForce GTX 1060: 192-bit GDDR5, 1536 KB L2, 10 LTCs (10 SMs) x 2 LTS.
+            // Source: the same product table (GTX 1060 3 GB / 6 GB rows: 192-bit, 1536 KB, 10 SMs).
+            (0x130, 6) => Some(Self {
+                bus_width: 192,
+                ram_type: 0x08,
+                fbp_count: 3,
+                fbp_mask: 0x07,
+                l2_cache_bytes: 1_572_864,
+                ltc_count: 10,
+                lts_count: 20,
+            }),
+            // GP107, GeForce GTX 1050 Ti: 128-bit GDDR5, 1024 KB L2, 6 LTCs (6 SMs) x 2 LTS.
+            // Source: the same product table (GTX 1050 Ti row: 128-bit, 1024 KB, 6 SMs).
+            (0x130, 7) => Some(Self {
+                bus_width: 128,
+                ram_type: 0x08,
+                fbp_count: 2,
+                fbp_mask: 0x03,
+                l2_cache_bytes: 1_048_576,
+                ltc_count: 6,
+                lts_count: 12,
+            }),
+            // GP108, GeForce GT 1030: 64-bit GDDR5, 512 KB L2, 3 LTCs (3 SMs) x 2 LTS.
+            // Source: the same product table (GT 1030 rows: 64-bit, 512 KB, 3 SMs).
+            (0x130, 8) => Some(Self {
+                bus_width: 64,
+                ram_type: 0x08,
+                fbp_count: 1,
+                fbp_mask: 0x01,
+                l2_cache_bytes: 524_288,
+                ltc_count: 3,
+                lts_count: 6,
+            }),
+            _ => None,
+        }
+    }
+
     /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
     /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`)
     /// or zero (e.g. before cold-POST Devinit completes).
@@ -2627,19 +2709,17 @@ impl FbGeometry {
 /// [`FbGeometry::gv100_default`]). This is the fallback-only table — it is applied where the
 /// live BAR0 probe has no answer, never in place of one.
 pub const fn fb_geometry_fallback(boot0: u32) -> Option<FbGeometry> {
-    let _ = boot0;
-    None
+    FbGeometry::chip_fallback(boot0)
 }
 
 /// The geometry of one `NV2080_CTRL_FB_INFO` index: the live probe's value when it has one,
-/// else the per-chip fallback (the table lands in the next commit), else the former GV100 default,
+/// else the per-chip fallback of [`FbGeometry::chip_fallback`], else the former GV100 default,
 /// else `None` (a field no source documents, so the caller answers zero rather than a value
 /// invented for the chip).
 fn chip_geo(boot0: u32, fb_geo: Option<FbGeometry>) -> FbGeometry {
-    let chip = FbGeometry::gv100_default();
-    let _ = boot0; // the per-chip table lands in the next commit
-                   // The probe is the truth where it has one: zero is its "no answer" marker, and a value the
-                   // chip fallback has no source for must not become an invented reply either.
+    let chip = FbGeometry::chip_fallback(boot0).unwrap_or_else(FbGeometry::gv100_default);
+    // The probe is the truth where it has one: zero is its "no answer" marker, and a value the
+    // chip fallback has no source for must not become an invented reply either.
     fn from_probe(probe: u32, fallback: u32, default: u32) -> u32 {
         if probe != 0 {
             probe
@@ -3769,7 +3849,7 @@ pub fn fb_info_v2_with_usable(
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
 /// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
 /// top window scales below 512 MiB). `boot0` is the GPU's PMC_BOOT_0: it selects the per-chip
-/// geometry fallback for indices the live probe has no answer
+/// geometry fallback of [`FbGeometry::chip_fallback`] for indices the live probe has no answer
 /// for.
 pub fn fb_info_v2_with_heap(
     boot0: u32,

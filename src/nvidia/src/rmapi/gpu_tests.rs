@@ -9363,6 +9363,9 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
 /// NVIDIA's 580.178.04 FB info on both Tesla P100 PCIe 16 GB cards (0x20801303, stage3h
 /// control log): L2 cache 4 MiB (index 0x1b) and 32 LTS (index 0x23); the neighbouring
 /// indices of the same requests (bus width, FBP count and mask, LTC count) are unchanged.
+///
+/// The GP100 override is a fallback only: its two documented values stand when the probe has
+/// no answer for those indices, and a probe that answered them is left alone.
 #[test]
 fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
     use crate::rmapi::gpu::{fb_info_v2_with_usable, gp100_fb_info_overrides};
@@ -9383,30 +9386,43 @@ fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
         }
         params
     };
+    // `boot0` of a GV100: no per-chip fallback row, so the legacy GV100-shaped reply stands.
+    const GV100: u32 = 0x1400_00a1;
+    // `boot0` of a Tesla P100 PCIe (GP100), whose fallback row is the documented 4 MiB / 32.
+    const GP100: u32 = 0x1300_00a1;
     let indexes = [0x0b, 0x19, 0x1b, 0x1a, 0x22, 0x23];
     let mut gv100 = request(&indexes);
     assert_eq!(
-        fb_info_v2_with_usable(0x1400_00a1, &bars, 16u64 << 30, 0, &mut gv100),
+        fb_info_v2_with_usable(GV100, &bars, 16u64 << 30, 0, &mut gv100),
         status::OK
     );
     let values = |p: &[u8]| [0, 1, 2, 3, 4, 5].map(|i| word(p, 8 + 8 * i));
     assert_eq!(values(&gv100), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
-    // The override is a fallback: with no probe it still answers the documented 4 MiB / 32,
-    // and the neighbouring indices keep the legacy GV100 shape they answer today.
-    let mut p100 = gv100.clone();
+    // A GP100 whose probe did not run answers its own documented geometry, not GV100's
+    // (FBP count has no documented source in the fallback row, so it is not invented).
+    let mut p100 = request(&indexes);
+    assert_eq!(
+        fb_info_v2_with_usable(GP100, &bars, 16u64 << 30, 0, &mut p100),
+        status::OK
+    );
+    assert_eq!(values(&p100), [0x1000, 0, 0x40_0000, 0xff, 0x10, 0x20]);
+    // Branch (в): no probe at all -> the documented 4 MiB / 32, and nothing else changes.
     gp100_fb_info_overrides(None, &mut p100[4..], indexes.len());
-    assert_eq!(values(&p100), [0x1000, 8, 0x40_0000, 0xff, 0x10, 0x20]);
+    assert_eq!(values(&p100), [0x1000, 0, 0x40_0000, 0xff, 0x10, 0x20]);
     // Branch (а): the probe answered 4 MiB / 32 -> the override leaves both untouched.
     let probed = FbGeometry {
         l2_cache_bytes: 0x40_0000,
         lts_count: 0x20,
         ..FbGeometry::gv100_default()
     };
-    let mut measured = gv100.clone();
-    gp100_fb_info_overrides(Some(probed), &mut measured[4..], indexes.len());
-    assert_eq!(values(&measured), [0x1000, 8, 0x60_0000, 0xff, 0x10, 0x40]);
+    gp100_fb_info_overrides(Some(probed), &mut p100[4..], indexes.len());
+    assert_eq!(values(&p100), [0x1000, 0, 0x40_0000, 0xff, 0x10, 0x20]);
     // Branch (б): the probe ran but answered zero L2/LTS -> the override fills both in.
-    let mut empty = gv100.clone();
+    let mut empty = request(&indexes);
+    assert_eq!(
+        fb_info_v2_with_usable(GP100, &bars, 16u64 << 30, 0, &mut empty),
+        status::OK
+    );
     for i in 0..indexes.len() {
         if matches!(word(&empty, 4 + 8 * i), 0x1b | 0x23) {
             empty[8 + 8 * i..12 + 8 * i].copy_from_slice(&0u32.to_le_bytes());
@@ -9418,32 +9434,193 @@ fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
         ..FbGeometry::gv100_default()
     };
     gp100_fb_info_overrides(Some(zero_probe), &mut empty[4..], indexes.len());
-    assert_eq!(values(&empty), [0x1000, 8, 0x40_0000, 0xff, 0x10, 0x20]);
+    assert_eq!(values(&empty), [0x1000, 0, 0x40_0000, 0xff, 0x10, 0x20]);
     // A probe that answered a different positive L2 keeps it: the constant does not overrule it.
+    let mut measured = request(&indexes);
     let other = FbGeometry {
         l2_cache_bytes: 3_145_728,
         lts_count: 48,
         ..FbGeometry::gv100_default()
     };
-    let mut other_measured = gv100.clone();
+    assert_eq!(
+        fb_info_v2_with_usable(GP100, &bars, 16u64 << 30, 0, &mut measured),
+        status::OK
+    );
     for i in 0..indexes.len() {
-        match word(&other_measured, 4 + 8 * i) {
-            0x1b => {
-                other_measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&3_145_728u32.to_le_bytes())
-            }
-            0x23 => other_measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&48u32.to_le_bytes()),
+        match word(&measured, 4 + 8 * i) {
+            0x1b => measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&3_145_728u32.to_le_bytes()),
+            0x23 => measured[8 + 8 * i..12 + 8 * i].copy_from_slice(&48u32.to_le_bytes()),
             _ => {}
         }
     }
-    gp100_fb_info_overrides(Some(other), &mut other_measured[4..], indexes.len());
-    assert_eq!(
-        values(&other_measured),
-        [0x1000, 8, 3_145_728, 0xff, 0x10, 48]
-    );
+    gp100_fb_info_overrides(Some(other), &mut measured[4..], indexes.len());
+    assert_eq!(values(&measured), [0x1000, 0, 3_145_728, 0xff, 0x10, 48]);
     // A count past the end of the list stops at the list's end.
     let mut short = request(&[0x1b]);
     gp100_fb_info_overrides(None, &mut short[4..12], 5);
     assert_eq!(word(&short, 8), 0x40_0000);
+}
+
+/// The per-chip geometry fallback table (issue #633, task 2), row by row, through the public
+/// `fb_info_v2_with_usable` that the legacy path uses. Each row is asserted against the boot0
+/// of that chip with no live probe (`fb_geo == None`), which is the only case the fallback may
+/// answer. Sources are per row in `FbGeometry::chip_fallback`.
+#[test]
+fn fb_geometry_fallback_rows_are_per_chip_and_documented() {
+    use crate::rmapi::gpu::{fb_geometry_fallback, fb_info_v2_with_usable, FbGeometry};
+
+    let bars = PciBars {
+        bar0: 0xa900_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x3800_0000_0000,
+        bar1_size: 0x4_0000_0000,
+        bar2: 0x3840_0000_0000,
+        bar2_size: 0x200_0000,
+    };
+    // boot0, ram type, bus width, L2 bytes, LTC, LTS, FBP count, FBP mask. The boot0 values
+    // are the ones `GpuFacts::arch` decodes as the named chip (0x130:0 GP100, :2 GP102,
+    // :4 GP104, :6 GP106, :7 GP107, :8 GP108).
+    let rows: [(u32, u32, u32, u32, u32, u32, u32, u32); 6] = [
+        (0x1300_00a1, 0x0f, 4096, 0x40_0000, 16, 32, 0, 0xff), // GP100
+        (0x1320_00a1, 0x10, 352, 2_883_584, 11, 44, 6, 0x3f),  // GP102 (GTX 1080 Ti)
+        (0x1340_00a1, 0x10, 256, 2_097_152, 20, 40, 4, 0x0f),  // GP104 (GTX 1080)
+        (0x1360_00a1, 0x08, 192, 1_572_864, 10, 20, 3, 0x07),  // GP106 (GTX 1060)
+        (0x1370_00a1, 0x08, 128, 1_048_576, 6, 12, 2, 0x03),   // GP107 (GTX 1050 Ti)
+        (0x1380_00a1, 0x08, 64, 524_288, 3, 6, 1, 0x01),       // GP108 (GT 1030)
+    ];
+    let indexes: [u32; 7] = [0x0b, 0x1b, 0x22, 0x23, 0x19, 0x1a, 0x0d];
+    for (boot0, ram, bus, l2, ltc, lts, fbp, mask) in rows {
+        let row = fb_geometry_fallback(boot0).unwrap_or_else(|| {
+            std::panic!("no fallback row for boot0 {boot0:#x}");
+        });
+        assert_eq!(
+            (
+                row.bus_width,
+                row.ram_type,
+                row.l2_cache_bytes,
+                row.ltc_count,
+                row.lts_count,
+                row.fbp_count,
+                row.fbp_mask
+            ),
+            (bus, ram, l2, ltc, lts, fbp, mask),
+            "row for boot0 {boot0:#x}"
+        );
+        let mut params = std::vec![0u8; 1028];
+        params[0..4].copy_from_slice(&(indexes.len() as u32).to_le_bytes());
+        for (i, idx) in indexes.iter().enumerate() {
+            params[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+        }
+        assert_eq!(
+            fb_info_v2_with_usable(boot0, &bars, 16u64 << 30, 0, &mut params),
+            status::OK
+        );
+        let answered = |i: usize| word(&params, 8 + 8 * i);
+        assert_eq!(answered(0), bus, "BUS_WIDTH for {boot0:#x}");
+        assert_eq!(answered(1), l2, "L2CACHE_SIZE for {boot0:#x}");
+        assert_eq!(answered(2), ltc, "LTC_COUNT for {boot0:#x}");
+        assert_eq!(answered(3), lts, "LTS_COUNT for {boot0:#x}");
+        assert_eq!(answered(4), fbp, "FBP_COUNT for {boot0:#x}");
+        assert_eq!(answered(5), mask, "FBP_MASK for {boot0:#x}");
+        assert_eq!(answered(6), ram, "RAM_TYPE for {boot0:#x}");
+    }
+    // Every other chip keeps the former GV100-shaped reply of the legacy path, and the rows
+    // above are not a blanket "any Pascal chip" table.
+    assert_eq!(fb_geometry_fallback(0x1400_00a1), None, "GV100");
+    assert_eq!(fb_geometry_fallback(0x1170_00a2), None, "GM107");
+    assert_eq!(fb_geometry_fallback(0x1240_00a1), None, "GM204");
+    assert_eq!(fb_geometry_fallback(0x15b0_00a2), None, "GV11B");
+    assert_eq!(
+        fb_geometry_fallback(0x13b0_00a1),
+        None,
+        "GP100 revision other than 0x130:0"
+    );
+    // GV100 through the same public call still answers its own numbers.
+    let mut gv100 = std::vec![0u8; 1028];
+    gv100[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gv100[4..8].copy_from_slice(&0x0bu32.to_le_bytes());
+    gv100[12..16].copy_from_slice(&0x1bu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_with_usable(0x1400_00a1, &bars, 16u64 << 30, 0, &mut gv100),
+        status::OK
+    );
+    assert_eq!(
+        (word(&gv100, 8), word(&gv100, 16)),
+        (0x1000, 0x60_0000),
+        "GV100 keeps 4096-bit / 6 MiB"
+    );
+    let _ = FbGeometry::gv100_default();
+}
+
+/// The probe always wins over the constants and over the per-chip fallback (issue #633,
+/// tasks 1 and 2). The probe is fed the way the driver feeds it — 11 BAR0 words through
+/// `gpu_attach_registers` — and its decoded answers, which match no constant, are what the
+/// override then has to leave alone. The same node without those words answers only the
+/// documented GP100 fallback.
+#[test]
+fn fb_geometry_probe_always_beats_the_chip_fallback() {
+    // A GP100 probe whose decoded answers are deliberately not 4 MiB / 32: 6 FBPs / 12 FBPAs,
+    // HBM2, 14 active LTCs, 3 slices/LTC of 80 KiB. Every word is a valid register reading.
+    let probe_words: [u32; 11] = [6, 12, 0, 0, 0, 14, 4 << 28, (3 << 16) | 80, 0, 7, 0];
+    let probe = FbGeometry::from_registers(0x1300_00a1, &probe_words)
+        .expect("the probe words decode on GP100");
+    assert_ne!(probe.l2_cache_bytes, 0x40_0000);
+    assert_ne!(probe.lts_count, 0x20);
+
+    let mut gp100 = Gp100Subdevice::new();
+    assert!(gp100.facts().is_gp100());
+    // Feed the probe exactly as the attach does, then read what the node stored: the same
+    // value the FB_INFO call sites pass as `fb_geo`.
+    let mut attach = [0xbadf_3000u32; super::node::ATTACH_REGISTERS.len()];
+    attach[30..41].copy_from_slice(&probe_words);
+    gp100.node.gpu_attach_registers(0, &attach).unwrap();
+    assert_eq!(
+        gp100.facts().fb_geo,
+        Some(probe),
+        "the attach stores the decoded probe"
+    );
+    // The override must not touch an index the probe answered.
+    let indexes: [u32; 6] = [0x0b, 0x19, 0x1a, 0x1b, 0x22, 0x23];
+    let mut list = std::vec![0u8; 8 * indexes.len()];
+    for (i, idx) in indexes.iter().enumerate() {
+        list[8 * i..8 * i + 4].copy_from_slice(&idx.to_le_bytes());
+        let value = match idx {
+            0x0b => probe.bus_width,
+            0x19 => probe.fbp_count,
+            0x1a => probe.fbp_mask,
+            0x1b => probe.l2_cache_bytes,
+            0x22 => probe.ltc_count,
+            _ => probe.lts_count,
+        };
+        list[8 * i + 4..8 * i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let before = list.clone();
+    gp100_fb_info_overrides(Some(probe), &mut list, indexes.len());
+    assert_eq!(
+        list, before,
+        "a probe that answered keeps every one of its answers"
+    );
+
+    // The same node with an empty attach (no probe) answers only the documented fallback.
+    let plain = Gp100Subdevice::new();
+    assert_eq!(
+        plain
+            .node
+            .gpus
+            .facts(Gp100Subdevice::GPU_ID)
+            .unwrap()
+            .fb_geo,
+        None
+    );
+    let mut list = std::vec![0u8; 8 * indexes.len()];
+    for (i, idx) in indexes.iter().enumerate() {
+        list[8 * i..8 * i + 4].copy_from_slice(&idx.to_le_bytes());
+        list[8 * i + 4..8 * i + 8].copy_from_slice(&0u32.to_le_bytes());
+    }
+    gp100_fb_info_overrides(None, &mut list, indexes.len());
+    assert_eq!(word(&list, 4), 0, "FBP count is not invented");
+    assert_eq!(word(&list, 28), 0x40_0000, "documented 4 MiB stands");
+    assert_eq!(word(&list, 44), 0x20, "documented 32 stands");
 }
 
 /// NVIDIA's 580.178.04 GR caps table on both Tesla P100s (0x20801227, stage3h control
