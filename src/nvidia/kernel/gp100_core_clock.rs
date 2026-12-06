@@ -25,25 +25,34 @@ const SAVED_WORDS: usize = 3 + 2 + direct::VID_LINES.len();
 /// Devices whose clock this module may hold raised at once.
 const SLOTS: usize = 8;
 
-/// Bring-up notes `0x4c47_03f0..0x4c47_03f7`.
+/// Bring-up notes `0x4c47_0430..0x4c47_043a`. (`0x4c47_03e0..0x4c47_03f0` belongs to
+/// `gp100_nonstall` and `0x4c47_03e8..0x4c47_03ea` to `gp104_sec2`; this block was moved after
+/// the first run showed the collision.)
 mod note {
     /// 0 refused, 1 applied (and saved), 2 restored, 3 the save table was full.
-    pub const PHASE: u32 = 0x4c47_03f0;
+    pub const PHASE: u32 = 0x4c47_0430;
     /// `gp100_clock_direct::Refusal::code`.
-    pub const REFUSAL: u32 = 0x4c47_03f1;
+    pub const REFUSAL: u32 = 0x4c47_0431;
     /// The register the refusal names.
-    pub const REFUSAL_REGISTER: u32 = 0x4c47_03f2;
+    pub const REFUSAL_REGISTER: u32 = 0x4c47_0432;
     /// The word the refusal read, or the NDIV the loop stuck at (for `LoopIgnored`).
-    pub const REFUSAL_WORD: u32 = 0x4c47_03f3;
+    pub const REFUSAL_WORD: u32 = 0x4c47_0433;
     /// The target clock in kHz.
-    pub const TARGET_KHZ: u32 = 0x4c47_03f4;
+    pub const TARGET_KHZ: u32 = 0x4c47_0434;
     /// `from_ndiv << 16 | to_ndiv`.
-    pub const NDIV: u32 = 0x4c47_03f5;
+    pub const NDIV: u32 = 0x4c47_0435;
     /// `duty << 16 | vid_code`.
-    pub const RAILS: u32 = 0x4c47_03f6;
+    pub const RAILS: u32 = 0x4c47_0436;
     /// 0 the target came from the PROM, 1 from the parameter; bit 8 the word lacked the
     /// invariant the capture found.
-    pub const SOURCE: u32 = 0x4c47_03f7;
+    pub const SOURCE: u32 = 0x4c47_0437;
+    /// The saved GPC request word the restore put back.
+    pub const RESTORE_EXPECTED: u32 = 0x4c47_0438;
+    /// What the request word reads after that restore (equal to the above, or the write has not
+    /// landed).
+    pub const RESTORE_ACTUAL: u32 = 0x4c47_0439;
+    /// The NDIV DEBUG2 reads after the restore (the saved word's NDIV when the loop followed).
+    pub const RESTORE_DEBUG2: u32 = 0x4c47_043a;
 }
 
 unsafe extern "C" {
@@ -210,8 +219,24 @@ pub(crate) unsafe fn restore_locked(
     let Some(saved) = take(pci) else {
         return true;
     };
+    let expected = saved.sw_req[0];
     direct::restore(guard, &saved);
-    unsafe { nv_rs_bringup_note(pci, note::PHASE, 2) };
+    // Read the loop back: the saved word is what the restore wrote, and DEBUG2 is what the loop
+    // is at, so the pair is the rollback evidence rather than the intent.
+    let actual = guard
+        .read(direct::DOMAINS[0].block + direct::NAFLL_OFF_SW_FREQ_REQ)
+        .unwrap_or(u32::MAX);
+    let debug2 = direct::debug2_ndiv(
+        guard
+            .read(direct::DOMAINS[0].block + direct::NAFLL_OFF_DEBUG2)
+            .unwrap_or(u32::MAX),
+    );
+    unsafe {
+        nv_rs_bringup_note(pci, note::RESTORE_EXPECTED, expected);
+        nv_rs_bringup_note(pci, note::RESTORE_ACTUAL, actual);
+        nv_rs_bringup_note(pci, note::RESTORE_DEBUG2, u32::from(debug2));
+        nv_rs_bringup_note(pci, note::PHASE, 2);
+    }
     true
 }
 
