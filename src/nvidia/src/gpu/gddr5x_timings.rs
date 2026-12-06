@@ -127,6 +127,56 @@ impl DramType {
         }
     }
 
+    /// Decodes the 4-bit `NV_PFB_FBPA_FBIO_BROADCAST_DDR_MODE` field for the chip family `arch`
+    /// names (`arch` is the driver's `PMC_BOOT_0` decode `((boot0 >> 3) & 0x20 | (boot0 >> 24) &
+    /// 0x1f) << 4`).
+    ///
+    /// Pascal GP100 has its own table; every other family keeps [`Self::from_fbio_ddr_mode`]. See
+    /// [`Self::from_fbio_ddr_mode_gp100`] for the sources of the one differing entry.
+    #[inline]
+    pub const fn from_fbio_ddr_mode_for_arch(arch: u32, ddr_mode: u8) -> Self {
+        match arch {
+            0x130 => Self::from_fbio_ddr_mode_gp100(ddr_mode),
+            _ => Self::from_fbio_ddr_mode(ddr_mode),
+        }
+    }
+
+    /// Pascal GP100 (`PMC_BOOT_0` arch `0x130`) decoding of `NV_PFB_FBPA_FBIO_BROADCAST[3:0]`.
+    ///
+    /// The table is [`Self::from_fbio_ddr_mode`] with one entry corrected, because the only
+    /// positive source for a *Pascal* DDR-mode byte is a measurement on our own Tesla
+    /// P100-PCIE-16GB (GP100, PCI `10de:15f8`, `PMC_BOOT_0 = 0x130000a1`):
+    ///
+    /// | nibble | GP100 answer | source |
+    /// |---|---|---|
+    /// | `0x1` | SDDR3 | the `_nv045286rm`..`_nv045283rm` table shared with [`Self::from_fbio_ddr_mode`]; no Pascal board contradicts it |
+    /// | `0x3` | GDDR4 | same table |
+    /// | `0x4` | GDDR5 (`0x08`) | same table; measured on Pascal GP102/GP104 (`0x9a0590[3:0] = 4`, `fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa`) |
+    /// | `0x6` | SDDR4 | same table |
+    /// | `0x7` | HBM2 (`0x0f`) | same table; read `0x9a0590 = 7` on the V100 fixture (`fb_geometry_decodes_gv100_v100_and_cmp100_210`) |
+    /// | `0x8` | GDDR5X (`0x10`) | same table; our own P104-100 reads DDR mode `8` (`decisions-clocks-0358-from-lead.md`) |
+    /// | `0xa` | LPDDR4 | same table |
+    /// | `0xb` | **HBM2 (`0x0f`)** | the shared table says HBM1 (`0x0e`), but the live GP100 reads `0x9a0590 = 0x0000_0d0b` (monitor report `sweep-0015Z-from-monitor.md`: "`0x9a0590`=`0x00000d0b`, read 9 times") and NVIDIA's driver answers `RAM_TYPE` index `0x0d` = `0x0f` on that same board (comparison table of the same report: stock `0x0f HBM2` against our `0x0e HBM1`). The board is the Tesla P100-PCIE-16GB named above, measured with 580.178.04; the same `0x0f` is recorded for 580.196.07 on this board. In other words the `0xb -> HBM1` row is a Volta-era row that does not describe GP100 |
+    /// | `0x0`, `0x2`, `0x5`, `0x9` | unknown (`0`) | no source states them for Pascal: the shared table leaves them unmapped, and no Pascal measurement exists for any of them |
+    /// | `0xc`..`0xf` | unknown (`0`) | the shared table maps them to GDDR6/GDDR6X/HBM3/GDDR7, parts Volta and later; no Pascal board reads them, so on GP100 they stay unknown rather than being guessed |
+    ///
+    /// Every entry the two tables agree on comes from [`Self::from_fbio_ddr_mode`]; only `0xb`
+    /// differs, so no other Pascal behaviour changes, in particular GDDR5 `4` and GDDR5X `8`,
+    /// the two values the GDDR5X timing guard checks.
+    #[inline]
+    pub const fn from_fbio_ddr_mode_gp100(ddr_mode: u8) -> Self {
+        match ddr_mode & 0x0f {
+            // Corrected: the live GP100 reads this and stock answers HBM2 for it.
+            0xb => Self::Hbm2,
+            // Every nibble no Pascal source covers stays unknown on GP100; the shared table only
+            // supplies the rows a Pascal board has actually been read against (1, 3, 4, 6, 7, 8,
+            // 10) and the rest (`0x0`, `0x2`, `0x5`, `0x9`, `0xc`..`0xf`) must not turn into a
+            // part this chip has never been seen with.
+            0x1 | 0x3 | 0x4 | 0x6 | 0x7 | 0x8 | 0xa => Self::from_fbio_ddr_mode(ddr_mode & 0x0f),
+            0x0 | 0x2 | 0x5 | 0x9 | 0xc | 0xd | 0xe | 0xf => Self::Unknown(ddr_mode & 0x0f),
+            other => Self::Unknown(other),
+        }
+    }
     /// Corresponding `NV2080_CTRL_FB_INFO_RAM_TYPE_*` value (`ctrl2080fb.h`).
     #[inline]
     pub const fn nv2080_ram_type(self) -> u32 {
@@ -771,6 +821,54 @@ mod tests {
         assert_eq!(DramType::Gddr5x.nv2080_ram_type(), 0x10);
         assert_eq!(DramType::from_fbio_ddr_mode(12), DramType::Gddr6);
         assert_eq!(DramType::from_fbio_ddr_mode(13), DramType::Gddr6x);
+    }
+    /// The architecture-dependent decode. `0xb` is HBM1 in the Volta-era table but HBM2 on our
+    /// Pascal GP100 (source: `from_fbio_ddr_mode_gp100`); the nibbles a Pascal board actually
+    /// reads are unchanged, and no unmapped nibble is invented.
+    #[test]
+    fn dram_type_gp100_ddr_mode_b_is_hbm2_volta_row_kept() {
+        // The generic table (Volta and later) keeps its own row.
+        assert_eq!(DramType::from_fbio_ddr_mode(11), DramType::Hbm1);
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x140, 11),
+            DramType::Hbm1
+        );
+        // Pascal GP100: the live 0x9a0590 = 0x0000_0d0b reading answers HBM2 (0x0f), stock's
+        // answer on the same board, not HBM1 (0x0e).
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x130, 0xb),
+            DramType::Hbm2
+        );
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x130, 0xb).nv2080_ram_type(),
+            0x0f
+        );
+        // The two nibbles the GDDR5X guard and the Pascal probes rely on do not change.
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x130, FBIO_DDR_MODE_GDDR5X),
+            DramType::Gddr5x
+        );
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x130, 4),
+            DramType::Gddr5
+        );
+        assert_eq!(
+            DramType::from_fbio_ddr_mode_for_arch(0x130, 7),
+            DramType::Hbm2
+        );
+        // Unknown nibbles stay unknown, on GP100 and elsewhere.
+        for nibble in [0x0u8, 0x2, 0x5, 0x9, 0xc, 0xd, 0xe, 0xf] {
+            assert_eq!(
+                DramType::from_fbio_ddr_mode_for_arch(0x130, nibble),
+                DramType::Unknown(nibble),
+                "GP100 nibble {nibble:#x}"
+            );
+            assert_eq!(
+                DramType::from_fbio_ddr_mode_for_arch(0x130, nibble).nv2080_ram_type(),
+                0,
+                "GP100 nibble {nibble:#x} RAM type"
+            );
+        }
     }
 
     #[test]

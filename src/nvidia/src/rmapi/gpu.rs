@@ -2591,6 +2591,22 @@ impl FbGeometry {
         }
     }
 
+    /// The `NV2080_CTRL_FB_INFO_RAM_TYPE` of one live `NV_PFB_FBPA_FBIO_BROADCAST` word: the
+    /// DDR-mode decode of the chip family `boot0` names, or `0` (unknown) when the word carries
+    /// no DDR mode at all (unreadable, or read as zero before cold-POST Devinit has populated
+    /// the FBPA block).
+    const fn ram_type_of(boot0: u32, fbio_bc: u32) -> u32 {
+        if fbio_bc == 0 || (fbio_bc >> 20) == 0xbad || fbio_bc == u32::MAX {
+            return 0;
+        }
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode_for_arch(
+            arch,
+            (fbio_bc & 0x0f) as u8,
+        )
+        .nv2080_ram_type()
+    }
+
     /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
     /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`)
     /// or zero (e.g. before cold-POST Devinit completes).
@@ -2636,9 +2652,7 @@ impl FbGeometry {
         if !valid(fbio_bc) {
             return None;
         }
-        let ram_type =
-            crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode((fbio_bc & 0x0f) as u8)
-                .nv2080_ram_type();
+        let ram_type = Self::ram_type_of(boot0, fbio_bc);
         if ram_type == 0 {
             return None;
         }

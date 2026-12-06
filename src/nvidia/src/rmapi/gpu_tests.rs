@@ -9621,6 +9621,69 @@ fn fb_geometry_probe_always_beats_the_chip_fallback() {
     assert_eq!(word(&list, 28), 0x40_0000, "documented 4 MiB stands");
     assert_eq!(word(&list, 44), 0x20, "documented 32 stands");
 }
+/// Task 1: the P100 DDR-mode byte through the real probe. `0xb` on GP100 must answer HBM2
+/// (`0x0f`), the value NVIDIA's driver answers on that board; the P104 nibble `8` stays
+/// GDDR5X; a nibble no source maps stays unknown and is answered by the chip fallback, never
+/// guessed. Sources are in `DramType::from_fbio_ddr_mode_gp100`.
+#[test]
+fn fb_geometry_gp100_ddr_mode_b_is_hbm2_and_unknown_nibbles_stay_unknown() {
+    // The live P100 vector: 8 FBPs, 16 FBPAs, 16 LTCs, 2 slices x 128 KiB, 0x9a0590 =
+    // 0x0000_0d0b (monitor report sweep-0015Z).
+    let p100_words: [u32; 11] = [
+        8,
+        0x10,
+        0,
+        0,
+        0,
+        0x10,
+        4 << 28,
+        (2 << 16) | 128,
+        0,
+        0x0000_0d0b,
+        0,
+    ];
+    let p100 =
+        FbGeometry::from_registers(0x1300_00a1, &p100_words).expect("the live P100 words decode");
+    assert_eq!(p100.ram_type, 0x0f, "GP100 DDR mode 0xb is HBM2");
+    assert_eq!(
+        p100.bus_width, 4096,
+        "HBM2 keeps the 128-bit subpartition width"
+    );
+
+    // The P104-100 nibble 8 (GDDR5X) is unchanged: 8 FBPs, 4 FBPAs, 8 LTCs, 256-bit.
+    let p104_words: [u32; 11] = [4, 4, 0, 0, 0, 8, 4 << 28, (4 << 16) | 64, 0, 8, 0xbadf_0000];
+    let p104 = FbGeometry::from_registers(0x1340_00a1, &p104_words).expect("the P104 words decode");
+    assert_eq!(p104.ram_type, 0x10, "GP104 DDR mode 8 stays GDDR5X");
+    assert_eq!(p104.bus_width, 256);
+
+    // An unmapped nibble has no Pascal source and stays unknown in the decode; the per-chip
+    // fallback answers the index, not the DDR-mode byte.
+    assert_eq!(
+        crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode_for_arch(0x130, 0x2),
+        crate::gpu::gddr5x_timings::DramType::Unknown(2),
+        "nibble 0x2 has no Pascal source"
+    );
+    let bars = PciBars {
+        bar0: 0xa900_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x3800_0000_0000,
+        bar1_size: 0x4_0000_0000,
+        bar2: 0x3840_0000_0000,
+        bar2_size: 0x200_0000,
+    };
+    let mut params = std::vec![0u8; 1028];
+    params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    params[4..8].copy_from_slice(&0x0du32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_with_usable(0x1340_00a1, &bars, 16u64 << 30, 0, &mut params),
+        status::OK
+    );
+    assert_eq!(
+        word(&params, 8),
+        0x10,
+        "index 0x0d is answered by the documented GP104 fallback"
+    );
+}
 
 /// NVIDIA's 580.178.04 GR caps table on both Tesla P100s (0x20801227, stage3h control
 /// log); GV100 keeps its table.
