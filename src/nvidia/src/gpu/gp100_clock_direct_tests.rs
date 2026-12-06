@@ -21,12 +21,21 @@ const BOARD_OTHER_DEVICE: Board = Board {
     revision: BOARD_REVISION_P100,
 };
 
-/// One register file standing in for the GPU, plus whether the loops follow a write and whether
-/// the GPIO pins follow the line registers.
+/// One register file standing in for the GPU, plus the failures it can be told to model: whether
+/// the loops follow a write, whether the GPIO pins follow the line registers, and the three ways
+/// a rail or a readback can lie (a pin that needs the trigger, a pin that never follows, a duty
+/// write that is dropped, a DEBUG2 read that does not answer).
 struct Model {
     regs: std::vec::Vec<(u32, u32)>,
     loop_follows: bool,
     pins_follow: bool,
+    /// The pins follow the line registers only after `VID_TRIGGER`, as the hardware does when
+    /// the update is latched.
+    trigger_moves_pins: bool,
+    /// A write to `CORE_PWM_DUTY` is accepted and dropped: the PWM rail does not move.
+    stuck_duty: bool,
+    /// Every DEBUG2 read returns the bus-error word instead of the loop's NDIV.
+    debug2_bus_error: bool,
     writes: u32,
 }
 
@@ -36,6 +45,9 @@ impl Model {
             regs: initial.to_vec(),
             loop_follows: true,
             pins_follow: true,
+            trigger_moves_pins: false,
+            stuck_duty: false,
+            debug2_bus_error: false,
             writes: 0,
         }
     }
@@ -62,6 +74,15 @@ impl Model {
 
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.debug2_bus_error
+            && DOMAINS
+                .iter()
+                .any(|domain| offset == domain.block + NAFLL_OFF_DEBUG2)
+        {
+            // The word a failed MMIO read returns: its NDIV field reads 255, which every
+            // supported target would pass.
+            return Ok(0xbadf_0000);
+        }
         for domain in DOMAINS {
             if offset == domain.block + NAFLL_OFF_DEBUG2 {
                 let ndiv = if self.loop_follows {
@@ -77,7 +98,21 @@ impl RegisterIo for Model {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes += 1;
+        if offset == CORE_PWM_DUTY && self.stuck_duty {
+            // Accepted on the bus, never taken by the regulator.
+            return Ok(());
+        }
         self.put(offset, value);
+        if offset == VID_TRIGGER && self.trigger_moves_pins {
+            for &register in &VID_LINES {
+                let word = self.raw(register);
+                self.put(
+                    register,
+                    (word & !LINE_IN) | ((word & LINE_OUT) >> 12) << 14,
+                );
+            }
+            return Ok(());
+        }
         // A plain driven output drives its pin: the level register reflects OUT.
         if VID_LINES.contains(&offset) && self.pins_follow {
             if let Some(level) = vid_line_level(value) {
@@ -376,6 +411,35 @@ fn a_refusal_names_a_code_and_the_register_it_stopped_at() {
         .word(),
         62 | 78 << 16
     );
+    // A rail that did not take the value the move wrote carries its own code, register and pair:
+    // the caller must be able to tell it from a clean refusal (`RefusedAfterWrite`).
+    let unconfirmed = Refusal::RailNotConfirmed {
+        duty: 83,
+        vid_code: 79,
+    };
+    assert_eq!(
+        (
+            unconfirmed.code(),
+            unconfirmed.register(),
+            unconfirmed.word()
+        ),
+        (10, CORE_PWM_DUTY, 83 | 79 << 16)
+    );
+}
+
+#[test]
+fn a_prom_maximum_between_two_steps_rounds_down() {
+    // The caller passes the board's PROM P0 *maximum*. 1320 MHz is between NDIV 105 (1312.5)
+    // and 106 (1325), and a maximum must select the step at or below it, never above.
+    assert_eq!(ndiv_for_khz(1_320_000), Some(105));
+    assert!(khz_for_ndiv(105) <= 1_320_000);
+    assert!(khz_for_ndiv(106) > 1_320_000);
+    // A target exactly on a step is that step, and the captured maximum still selects the
+    // captured top point (1328.5 -> 106).
+    assert_eq!(ndiv_for_khz(1_325_000), Some(106));
+    assert_eq!(ndiv_for_khz(GPC_TOP_KHZ), Some(106));
+    assert_eq!(ndiv_for_khz(405_000), Some(32));
+    assert_eq!(ndiv_for_khz(0), None);
 }
 
 /// A duty register keeps the trigger bit of the last write pending, so a compare masks it.
@@ -674,7 +738,7 @@ fn the_move_writes_the_captured_word_from_the_drivers_own_boot_mode() {
     assert_eq!(debug2_ndiv(gpc_debug2), 106);
     // And the card's own words come back exactly: the rollback does not leave the captured mode
     // behind.
-    restore(&mut model, &saved);
+    restore(&mut model, &saved, |_| {});
     assert_eq!(model.raw(0x13_2a58), 0x0020_020c);
     assert_eq!(model.raw(0x13_6458), 0x0020_03cc);
     assert_eq!(model.raw(0x13_6e58), 0x0020_041c);
@@ -687,7 +751,9 @@ fn restore_puts_the_captured_boot_state_back() {
     else {
         panic!("apply refused");
     };
-    restore(&mut model, &saved);
+    // The rollback is confirmed, not merely written: every loop is back on its saved NDIV and
+    // both rails read back their saved pair.
+    assert!(restore(&mut model, &saved, |_| {}));
     for (offset, value) in captured_boot_state() {
         if offset == 0x13_2a50 || offset == 0x13_6450 || offset == 0x13_6e50 {
             continue;
@@ -703,18 +769,112 @@ fn restore_puts_the_captured_boot_state_back() {
     assert_eq!(model.raw(0xd67c), 0x7000);
 }
 
+/// The code the seven GPIO-VID pins actually carry (`LINE_IN`), which is what the regulator
+/// sees: a line register that drives a level is not the same thing as a pin that took it.
+fn pin_code(model: &Model) -> u32 {
+    let mut code = 0;
+    for (bit, register) in VID_LINES.iter().enumerate() {
+        code |= ((model.raw(*register) & LINE_IN) >> 14) << bit;
+    }
+    code
+}
+
 #[test]
-fn a_stubborn_pin_gets_the_gpio_trigger() {
+fn a_pin_that_follows_the_trigger_is_applied() {
     let mut model = Model::new(&captured_boot_state());
     model.pins_follow = false;
+    model.trigger_moves_pins = true;
     let Outcome::Applied { saved, .. } = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {})
     else {
         panic!("apply refused");
     };
+    // The pins lagged the line writes, the trigger latched them, and only then did the clocks
+    // go up: the rail the regulator sees is the point's.
     assert_eq!(model.raw(VID_TRIGGER), 1);
-    restore(&mut model, &saved);
-    // The restore follows the same rule and leaves the lines at their saved words.
+    assert_eq!(pin_code(&model), 61);
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_06a4);
+    // The restore follows the same rule, and it is confirmed: the pins are back at the boot
+    // code and the lines at their saved words.
+    assert!(restore(&mut model, &saved, |_| {}));
+    assert_eq!(pin_code(&model), 79);
     assert_eq!(model.raw(0xd610), 0x7000);
     assert_eq!(model.raw(0xd614), 0x7000);
     assert_eq!(model.raw(CORE_PWM_DUTY), PWM_TRIGGER | 0x42);
+}
+
+#[test]
+fn a_pin_that_never_follows_refuses_without_raising_the_clocks() {
+    let mut model = Model::new(&captured_boot_state());
+    model.pins_follow = false;
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    // The trigger was written and the pin still did not move, so the GPIO rail the regulator
+    // sees is not the one the move wrote. No clock goes up on that evidence.
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refused(Refusal::RailNotConfirmed {
+                duty: 83,
+                vid_code: 79
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(model.raw(VID_TRIGGER), 1);
+    // Every loop is still at the word the card booted with: the frequency never moved, and the
+    // rollback is confirmed, so this is a clean refusal rather than a partly changed board.
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_0204);
+    assert_eq!(model.raw(0x13_6458), 0x00f0_03d4);
+    assert_eq!(model.raw(0x13_6e58), 0x00f0_0424);
+    assert_eq!(model.raw(CORE_PWM_PERIOD), CORE_PWM_PERIOD_VALUE);
+    assert_eq!(model.raw(CORE_PWM_DUTY) & PWM_DUTY_MASK, 66);
+    assert_eq!(pin_code(&model), 79);
+}
+
+#[test]
+fn a_pwm_write_that_does_not_land_refuses_without_raising_the_clocks() {
+    let mut model = Model::new(&captured_boot_state());
+    model.stuck_duty = true;
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    // The duty write was accepted and dropped: the PWM rail is still at the boot point while
+    // the GPIO rail has moved, and the move refuses instead of ramping the clocks onto a pair
+    // it never reached.
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refused(Refusal::RailNotConfirmed {
+                duty: 66,
+                vid_code: 61
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(model.raw(0x13_2a58), 0x00f0_0204);
+    assert_eq!(model.raw(0x13_6e58), 0x00f0_0424);
+}
+
+#[test]
+fn a_debug2_read_that_does_not_answer_is_not_a_completed_move() {
+    let mut model = Model::new(&captured_boot_state());
+    model.debug2_bus_error = true;
+    let outcome = apply(&mut model, BOARD, BOOT0_GP100, GPC_TOP_KHZ, |_| {});
+    // The all-ones word a failed read returns decodes as NDIV 255, above every supported
+    // target: read as success it would report a move the loop never made.
+    let Outcome::RefusedAfterWrite { refusal, saved } = outcome else {
+        panic!("expected an unconfirmed rollback, got {outcome:?}");
+    };
+    assert_eq!(
+        refusal,
+        Refusal::NotReady {
+            block: 0x13_6e00,
+            word: 0xbadf_0000
+        }
+    );
+    // The rollback could not be confirmed either, because DEBUG2 is unreadable on the way out.
+    // The rails are therefore left *up* under a clock that may still be raised, and the caller
+    // is handed the boot state it would need to try again: this is the outcome that must not
+    // be reported as the clean `Refused`.
+    assert_eq!(model.raw(CORE_PWM_DUTY) & PWM_DUTY_MASK, 83);
+    assert_eq!(saved.sw_req[0], 0x00f0_0204);
+    assert_eq!(saved.pwm_duty & PWM_DUTY_MASK, 66);
+    assert_eq!(saved.vid_lines[0], 0x7000);
 }

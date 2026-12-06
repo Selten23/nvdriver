@@ -75,6 +75,12 @@
 //! - **Rollback is read, not intended.** [`restore`] is the only writer on the way out; the
 //!   kernel caller then reads the word back and DEBUG2
 //!   (`RESTORE_EXPECTED`/`RESTORE_ACTUAL`/`RESTORE_DEBUG2` notes).
+//! - **A rail and a rollback are confirmed before they are trusted.** No clock goes up until
+//!   both rails read back the pair the move wrote ([`Refusal::RailNotConfirmed`]), and
+//!   [`restore`] returns whether the rollback is *confirmed*: the three loops at their saved
+//!   NDIV on DEBUG2 before any rail is lowered, then both rails back at their saved pair. A
+//!   refusal that follows a write is [`Outcome::RefusedAfterWrite`] with the state still to put
+//!   back, not the clean [`Outcome::Refused`] a caller cannot tell it apart from.
 //!
 //! Three things are *not* verified by the capture that produced these numbers, and the
 //! opt-in stays off by default until they are:
@@ -305,6 +311,9 @@ pub enum Refusal {
     NotThisBoard { device: u16, revision: u8 },
     /// The card's own boot rail pair is not the pair `CORE_POINTS` was captured at.
     RailNotCaptured { duty: u32, vid_code: u32 },
+    /// A rail did not take the value the move wrote: the pair read back after the settling
+    /// time is not the point's, so the clock is not raised on evidence the board never gave.
+    RailNotConfirmed { duty: u32, vid_code: u32 },
     /// The target clock is not above the loop's present NDIV (never lower a card).
     NotAbove,
     /// A NAFLL block did not answer, or its CTRL bit 0 is clear.
@@ -327,6 +336,7 @@ impl Refusal {
             Self::NotAbove => 2,
             Self::NotThisBoard { .. } => 8,
             Self::RailNotCaptured { .. } => 9,
+            Self::RailNotConfirmed { .. } => 10,
             Self::NotReady { .. } => 3,
             Self::WriteRefused { .. } => 4,
             Self::LoopIgnored { .. } => 5,
@@ -342,7 +352,7 @@ impl Refusal {
             | Self::WriteRefused { block, .. }
             | Self::LoopIgnored { block, .. } => block,
             Self::VidLineNotPlain { register, .. } => register,
-            Self::RailNotCaptured { .. } => CORE_PWM_DUTY,
+            Self::RailNotCaptured { .. } | Self::RailNotConfirmed { .. } => CORE_PWM_DUTY,
             _ => 0,
         }
     }
@@ -358,7 +368,8 @@ impl Refusal {
             // The identity it actually read: device in the low 16 bits, revision above.
             Self::NotThisBoard { device, revision } => device as u32 | (revision as u32) << 16,
             // The pair it actually read: duty in the low 16 bits, GPIO-VID code above.
-            Self::RailNotCaptured { duty, vid_code } => duty | vid_code << 16,
+            Self::RailNotCaptured { duty, vid_code }
+            | Self::RailNotConfirmed { duty, vid_code } => duty | vid_code << 16,
             _ => 0,
         }
     }
@@ -389,8 +400,20 @@ pub struct Saved {
 /// Outcome of one apply: the state to restore and what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Applied { saved: Saved, applied: Applied },
+    Applied {
+        saved: Saved,
+        applied: Applied,
+    },
+    /// Refused with nothing written: the loops and the rails are where the boot left them.
     Refused(Refusal),
+    /// Refused *after* the rails or a loop had already been written, and the rollback could
+    /// not be confirmed. The two are not the same outcome for the caller: this one still holds
+    /// a partly changed board and carries `saved` so the caller can put it back, retry, or stop
+    /// the runtime rather than walk away from it.
+    RefusedAfterWrite {
+        refusal: Refusal,
+        saved: Saved,
+    },
 }
 
 #[inline]
@@ -398,13 +421,15 @@ pub const fn is_bus_error(word: u32) -> bool {
     word == u32::MAX || (word & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// The NDIV nearest to `khz`: the step is [`NAFLL_NDIV_STEP_KHZ`], so `khz` is rounded to the
-/// nearest step and clamped to the captured band. None for a zero or absurd request.
+/// The NDIV for `khz`: the step is [`NAFLL_NDIV_STEP_KHZ`], so `khz` is rounded **down** to the
+/// step and clamped to the captured band. Down is the direction a bound needs: the caller passes
+/// this board's PROM P0 *maximum*, and a maximum of 1320 MHz must select the NDIV that asks for
+/// 1312.5 MHz, never the one above it that asks for 1325. None for a zero or absurd request.
 pub const fn ndiv_for_khz(khz: u32) -> Option<u16> {
     if khz == 0 || khz > NAFLL_NDIV_STEP_KHZ * NAFLL_NDIV_MAX as u32 * 2 {
         return None;
     }
-    let steps = (khz + NAFLL_NDIV_STEP_KHZ / 2) / NAFLL_NDIV_STEP_KHZ;
+    let steps = khz / NAFLL_NDIV_STEP_KHZ;
     let ndiv = if steps < NAFLL_NDIV_MIN as u32 {
         NAFLL_NDIV_MIN
     } else if steps > NAFLL_NDIV_MAX as u32 {
@@ -570,7 +595,14 @@ fn set_domain_ndiv<R: RegisterIo, D: FnMut(u32)>(
     }
     let mut polls = 0;
     loop {
-        let seen = debug2_ndiv(rd(regs, block + NAFLL_OFF_DEBUG2));
+        let raw = rd(regs, block + NAFLL_OFF_DEBUG2);
+        // A DEBUG2 read that does not answer is not evidence that the loop followed: the
+        // all-ones word a failed read returns carries NDIV 255 in bits 15:8, which passes the
+        // check below on every supported target. Refuse instead of calling the move applied.
+        if is_bus_error(raw) {
+            return Err(Refusal::NotReady { block, word: raw });
+        }
+        let seen = debug2_ndiv(raw);
         if seen + 2 >= to {
             return Ok(());
         }
@@ -582,6 +614,68 @@ fn set_domain_ndiv<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
+/// Whether the loop of `domain` is at `ndiv`, read from DEBUG2: polls for up to [`LOOP_POLLS`]
+/// ramp delays, and treats a read that does not answer as "not yet", never as a confirmation.
+fn confirm_ndiv<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    domain: &Domain,
+    ndiv: u16,
+    delay_us: &mut D,
+) -> bool {
+    let mut polls = 0;
+    loop {
+        let raw = rd(regs, domain.block + NAFLL_OFF_DEBUG2);
+        if !is_bus_error(raw) && debug2_ndiv(raw) == ndiv {
+            return true;
+        }
+        if polls >= LOOP_POLLS {
+            return false;
+        }
+        polls += 1;
+        delay_us(RAMP_DELAY_US);
+    }
+}
+
+/// The rail pair the registers stand for right now: the PWM duty, and the GPIO-VID code the
+/// seven **pins** carry — `LINE_IN`, the level the regulator sees, not the OUT bit the line
+/// register drives. A pin that did not follow the trigger is not the rail the move asked for,
+/// and a read that did not answer is not a confirmed one.
+fn read_rails<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+    let duty = rd(regs, CORE_PWM_DUTY);
+    if is_bus_error(duty) {
+        return None;
+    }
+    let mut code = 0u32;
+    for (bit, register) in VID_LINES.iter().enumerate() {
+        let word = rd(regs, *register);
+        // A line that is not a plain driven output is not a level the regulator sees, and the
+        // read is not evidence of the pair.
+        vid_line_level(word)?;
+        code |= ((word & LINE_IN) >> 14) << bit;
+    }
+    Some((duty & PWM_DUTY_MASK, code))
+}
+
+/// Puts a partly changed card back and says which of the two outcomes happened: [`Refusal`]
+/// reported through [`Outcome::Refused`] when the rollback is confirmed (nothing of the move is
+/// left), and [`Outcome::RefusedAfterWrite`] with the saved state when it is not. A refusal the
+/// caller cannot tell apart from a clean one is how a board stays tuned with no owner (#674).
+fn undo<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: &Saved,
+    delay_us: &mut D,
+    refusal: Refusal,
+) -> Outcome {
+    if restore(regs, saved, &mut *delay_us) {
+        Outcome::Refused(refusal)
+    } else {
+        Outcome::RefusedAfterWrite {
+            refusal,
+            saved: *saved,
+        }
+    }
+}
+
 /// Puts every saved word back: the ramp-down steps keep whatever bits the register is in
 /// (after a move that is the captured word) and the last write of each domain is the saved word
 /// exactly, so the card ends in the mode it booted in. Frequency first (ramped down, never up),
@@ -590,7 +684,13 @@ fn set_domain_ndiv<R: RegisterIo, D: FnMut(u32)>(
 /// voltage) go before the lines
 /// whose level is 0, so no intermediate code is below the lower of the present and the saved
 /// codes.
-pub fn restore<R: RegisterIo>(regs: &mut R, saved: &Saved) {
+///
+/// Returns whether the rollback is **confirmed**, not merely written: every loop must show the
+/// saved NDIV on DEBUG2 before any rail is lowered, and both rails must read back their saved
+/// pair afterwards. False means the card may still be tuned, and the caller keeps the state it
+/// would need to put it back (`#674`).
+pub fn restore<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, saved: &Saved, mut delay_us: D) -> bool {
+    let mut clock_confirmed = true;
     for (index, domain) in DOMAINS.iter().enumerate() {
         let want = saved.sw_req[index];
         let to = request_ndiv(want);
@@ -607,6 +707,13 @@ pub fn restore<R: RegisterIo>(regs: &mut R, saved: &Saved) {
             }
         }
         wr(regs, domain.block + NAFLL_OFF_SW_FREQ_REQ, want);
+        // The write landing is not the loop coming down, and this is the ordering that matters:
+        // the rails may only fall once the clock has. A loop that did not follow stops the
+        // rollback here, with the voltage still up, and reports itself unconfirmed.
+        clock_confirmed &= confirm_ndiv(regs, domain, to, &mut delay_us);
+    }
+    if !clock_confirmed {
+        return false;
     }
     let want_duty = saved.pwm_duty & PWM_DUTY_MASK;
     let now_code = {
@@ -654,6 +761,13 @@ pub fn restore<R: RegisterIo>(regs: &mut R, saved: &Saved) {
         put_pwm(regs);
         put_vid(regs);
     }
+    delay_us(VR_SETTLE_US);
+    // A rail that did not take its saved value is not a rollback either, and the caller must
+    // not be told the card is where it booted.
+    let Some(want_code) = want_code else {
+        return false;
+    };
+    read_rails(regs) == Some((want_duty, want_code))
 }
 
 /// Raises this board's GPC (and the two fabric domains the stock driver raised with it) to
@@ -745,10 +859,12 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
     // not the capture's invariant; the move writes the captured word regardless.
     let word_untouched = saved.sw_req[0] & !NAFLL_NDIV_MASK != NAFLL_SW_REQ_INVARIANT;
     let mut lines = [0u32; VID_LINES.len()];
-    for (bit, (line, register)) in lines.iter_mut().zip(VID_LINES).enumerate() {
+    for (bit, (line, &base)) in lines.iter_mut().zip(saved.vid_lines.iter()).enumerate() {
         let level = (point.vid_code as u32 >> bit) & 1;
-        // Every line was checked above; a None here cannot happen and would leave the register.
-        *line = vid_line_word(rd(regs, register), level).unwrap_or_else(|| rd(regs, register));
+        // Built from the copy validated above, never from a fresh read: a read that failed here
+        // would put the bus-error word into the register, and the write below would hand it to
+        // the regulator as a full GPIO word.
+        *line = vid_line_word(base, level).unwrap_or(base);
     }
     // Rails first, slave (PWM) before master (GPIO-VID) when both rise: the PWM rail must not sit
     // below the VID rail on the way up.
@@ -769,6 +885,19 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
         wr(regs, VID_TRIGGER, 1);
     }
     delay_us(VR_SETTLE_US);
+    // The rails have to read back this point before a clock goes up. A write that did not land,
+    // or a GPIO pin that never followed the trigger, would otherwise come back as `Applied`
+    // with a rail still at its boot value and no evidence the board reached the point.
+    let rails_now = read_rails(regs);
+    if rails_now != Some((point.duty as u32, point.vid_code as u32)) {
+        let (duty, vid_code) = rails_now.unwrap_or((u32::MAX, u32::MAX));
+        return undo(
+            regs,
+            &saved,
+            &mut delay_us,
+            Refusal::RailNotConfirmed { duty, vid_code },
+        );
+    }
     // Frequency second, GPC last, so the fabric is up before the core is.
     for (index, domain) in DOMAINS.iter().enumerate().rev() {
         let to = if index == 0 {
@@ -781,8 +910,7 @@ pub fn apply<R: RegisterIo, D: FnMut(u32)>(
             continue;
         }
         if let Err(refusal) = set_domain_ndiv(regs, domain.block, from, to, &mut delay_us) {
-            restore(regs, &saved);
-            return Outcome::Refused(refusal);
+            return undo(regs, &saved, &mut delay_us, refusal);
         }
     }
     Outcome::Applied {

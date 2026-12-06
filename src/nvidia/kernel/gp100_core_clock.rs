@@ -47,7 +47,9 @@ const SLOTS: usize = 8;
 /// `gp100_nonstall` and `0x4c47_03e8..0x4c47_03ea` to `gp104_sec2`; this block was moved after
 /// the first run showed the collision.)
 mod note {
-    /// 0 refused, 1 applied (and saved), 2 restored, 3 the save table was full.
+    /// 0 refused, 1 applied (and saved), 2 restored (rollback *confirmed*), 3 the save table was
+    /// full, 4 the clock was moved and its rollback is unconfirmed, 5 the same with no room to
+    /// keep the state for a later attempt.
     pub const PHASE: u32 = 0x4c47_0430;
     /// `gp100_clock_direct::Refusal::code`.
     pub const REFUSAL: u32 = 0x4c47_0431;
@@ -213,9 +215,11 @@ pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
         direct::Outcome::Applied { saved, applied } => {
             if !save(pci, &saved) {
                 // No room to remember the move: undo it rather than raise a clock nothing will
-                // put back.
-                direct::restore(guard, &saved);
-                unsafe { nv_rs_bringup_note(pci, note::PHASE, 3) };
+                // put back. 4 when even that undo is unconfirmed: the card may still be tuned
+                // and no later teardown has the state to prove otherwise.
+                let undone =
+                    direct::restore(guard, &saved, |us| unsafe { nv_rs_os_busy_us(us) });
+                unsafe { nv_rs_bringup_note(pci, note::PHASE, if undone { 3 } else { 4 }) };
                 return;
             }
             unsafe {
@@ -245,11 +249,24 @@ pub(crate) unsafe fn apply(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
             nv_rs_bringup_note(pci, note::REFUSAL_WORD, refusal.word());
             nv_rs_bringup_note(pci, note::PHASE, 0);
         },
+        direct::Outcome::RefusedAfterWrite { refusal, saved } => unsafe {
+            // The move wrote before it refused and its rollback is unconfirmed, so the state is
+            // kept for the teardown restore instead of being dropped with the refusal: whatever
+            // failed the rollback now, a later `restore_after_runtime` (or the next start) has
+            // what it needs to try again. 4 says that; 5 adds that there was no room to keep it.
+            let kept = save(pci, &saved);
+            nv_rs_bringup_note(pci, note::REFUSAL, refusal.code());
+            nv_rs_bringup_note(pci, note::REFUSAL_REGISTER, refusal.register());
+            nv_rs_bringup_note(pci, note::REFUSAL_WORD, refusal.word());
+            nv_rs_bringup_note(pci, note::PHASE, if kept { 4 } else { 5 });
+        },
     }
 }
 
 /// Puts the saved registers of `pci` back under a register lock the caller already holds.
-/// Returns false when a slot exists but the write could not run.
+/// Returns whether the rollback is **confirmed**: false when a slot held state and the restore
+/// could not prove the card is back at its saved NDIV with both rails at their saved pair. A
+/// slot that holds nothing is not a failure: nothing was moved for this device.
 ///
 /// # Safety
 /// As [`apply`].
@@ -261,7 +278,7 @@ pub(crate) unsafe fn restore_locked(
         return true;
     };
     let expected = saved.sw_req[0];
-    direct::restore(guard, &saved);
+    let confirmed = direct::restore(guard, &saved, |us| unsafe { nv_rs_os_busy_us(us) });
     // Read the loop back: the saved word is what the restore wrote, and DEBUG2 is what the loop
     // is at, so the pair is the rollback evidence rather than the intent.
     let actual = guard
@@ -272,13 +289,26 @@ pub(crate) unsafe fn restore_locked(
             .read(direct::DOMAINS[0].block + direct::NAFLL_OFF_DEBUG2)
             .unwrap_or(u32::MAX),
     );
+    // A state that could not be retired is put back rather than dropped: the card may still be
+    // tuned, and only another attempt (a later teardown, or the next start) can retire it.
+    let kept = if confirmed { false } else { save(pci, &saved) };
     unsafe {
         nv_rs_bringup_note(pci, note::RESTORE_EXPECTED, expected);
         nv_rs_bringup_note(pci, note::RESTORE_ACTUAL, actual);
         nv_rs_bringup_note(pci, note::RESTORE_DEBUG2, u32::from(debug2));
-        nv_rs_bringup_note(pci, note::PHASE, 2);
+        nv_rs_bringup_note(
+            pci,
+            note::PHASE,
+            if confirmed {
+                2
+            } else if kept {
+                4
+            } else {
+                5
+            },
+        );
     }
-    true
+    confirmed
 }
 
 /// Whether `pci` has a saved state waiting.

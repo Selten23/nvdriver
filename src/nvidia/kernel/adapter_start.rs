@@ -3042,6 +3042,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
                 clear_retained_gddr5x_baseline(pci);
             } else {
+                // The opt-in GP100 clock was applied above under this same lock, so every
+                // failure from here on has to put it back: one cleanup, not one per error site.
+                let _ = unsafe { crate::gp100_core_clock::restore_locked(pci, &mut guard) };
                 return Err(-5);
             }
         }
@@ -3055,6 +3058,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
                     clear_retained_gddr5x_baseline(pci);
                 }
+                // As above: the clock this lock also carries goes back on the way out.
+                let _ = unsafe { crate::gp100_core_clock::restore_locked(pci, &mut guard) };
                 return Err(-5);
             }
         }
@@ -3142,6 +3147,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     clear_retained_gddr5x_baseline(pci);
                 }
             }
+            // The clock apply above ran before this fallible initialization, so the error path
+            // has to cover it too: otherwise a WPR MMIO error (or any later failure) returns
+            // through the HBM and GDDR5X cleanup and leaves the board tuned.
+            let _ = unsafe { crate::gp100_core_clock::restore_locked(pci, &mut guard) };
             return Err(err);
         }
     };
