@@ -9482,11 +9482,11 @@ fn fb_geometry_fallback_rows_are_per_chip_and_documented() {
     // :4 GP104, :6 GP106, :7 GP107, :8 GP108).
     let rows: [(u32, u32, u32, u32, u32, u32, u32, u32); 6] = [
         (0x1300_00a1, 0x0f, 4096, 0x40_0000, 16, 32, 0, 0xff), // GP100
-        (0x1320_00a1, 0x10, 352, 2_883_584, 11, 44, 6, 0x3f), // GP102 (GTX 1080 Ti)
-        (0x1340_00a1, 0x10, 256, 2_097_152, 20, 40, 4, 0x0f), // GP104 (GTX 1080)
-        (0x1360_00a1, 0x08, 192, 1_572_864, 10, 20, 3, 0x07), // GP106 (GTX 1060)
-        (0x1370_00a1, 0x08, 128, 1_048_576, 6, 12, 2, 0x03),  // GP107 (GTX 1050 Ti)
-        (0x1380_00a1, 0x08, 64, 524_288, 3, 6, 1, 0x01),      // GP108 (GT 1030)
+        (0x1320_00a1, 0x10, 352, 2_883_584, 11, 44, 6, 0x3f),  // GP102 (GTX 1080 Ti)
+        (0x1340_00a1, 0x10, 256, 2_097_152, 20, 40, 4, 0x0f),  // GP104 (GTX 1080)
+        (0x1360_00a1, 0x08, 192, 1_572_864, 10, 20, 3, 0x07),  // GP106 (GTX 1060)
+        (0x1370_00a1, 0x08, 128, 1_048_576, 6, 12, 2, 0x03),   // GP107 (GTX 1050 Ti)
+        (0x1380_00a1, 0x08, 64, 524_288, 3, 6, 1, 0x01),       // GP108 (GT 1030)
     ];
     let indexes: [u32; 7] = [0x0b, 0x1b, 0x22, 0x23, 0x19, 0x1a, 0x0d];
     for (boot0, ram, bus, l2, ltc, lts, fbp, mask) in rows {
@@ -9602,7 +9602,15 @@ fn fb_geometry_probe_always_beats_the_chip_fallback() {
 
     // The same node with an empty attach (no probe) answers only the documented fallback.
     let plain = Gp100Subdevice::new();
-    assert_eq!(plain.node.gpus.facts(Gp100Subdevice::GPU_ID).unwrap().fb_geo, None);
+    assert_eq!(
+        plain
+            .node
+            .gpus
+            .facts(Gp100Subdevice::GPU_ID)
+            .unwrap()
+            .fb_geo,
+        None
+    );
     let mut list = std::vec![0u8; 8 * indexes.len()];
     for (i, idx) in indexes.iter().enumerate() {
         list[8 * i..8 * i + 4].copy_from_slice(&idx.to_le_bytes());
