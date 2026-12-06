@@ -528,6 +528,15 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
 }
 
+/// Controls on a GSP-RM-mirrored object that nvdriver's own server answers (the kernel's
+/// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
+/// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), and 0x20800195
+/// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
+/// refuses with 0x57.
+pub fn gsp_host_side_control(cmd: u32) -> bool {
+    matches!(cmd, 0x0080_1401 | 0x2080_8165 | 0x2080_183c | 0x2080_0195)
+}
+
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     if let Some(method) = METHODS
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))

@@ -871,7 +871,9 @@ pub(crate) fn pre(
     // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
     // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
     // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
-    if matches!(cmd, 0x0080_1401 | 0x2080_8165 | 0x2080_183c) {
+    // CPU-RM's compute policy query (`0x2080_0195`) stays here too: GSP-RM refuses it with
+    // `0x57`, and cuInit then returns 100.
+    if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;

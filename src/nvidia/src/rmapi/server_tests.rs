@@ -706,3 +706,18 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
 }
+
+/// Controls a Turing-Blackwell GPU answers in nvdriver's own server although the object is
+/// mirrored in GSP-RM. 0x20800195 (GET_COMPUTE_POLICY_CONFIG) is a CPU-RM control in 580.178.04
+/// (flags 0x10b, no ROUTE_TO_PHYSICAL); GSP-RM answered it with 0x57 on an A100 and cuInit
+/// returned 100.
+#[test]
+fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
+    for cmd in [0x0080_1401, 0x2080_8165, 0x2080_183c, 0x2080_0195] {
+        assert!(gsp_host_side_control(cmd), "{cmd:#x}");
+    }
+    let flags = control_info(0x2080_0195).unwrap().flags;
+    assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    assert!(!gsp_host_side_control(0x2080_1303));
+    assert!(!gsp_host_side_control(0x90e6_0102));
+}

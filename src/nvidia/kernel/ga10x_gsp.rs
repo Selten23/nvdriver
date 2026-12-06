@@ -163,8 +163,18 @@ pub(crate) struct PciInfo {
     pub page_size: u64,
     pub domain: u32,
     pub link_cap: u32,
+    pub hypervisor_type: u32,
     pub is_passthru: u8,
-    pub pad2: [u8; 7],
+    pub oor_arch: u8,
+    pub upstream_l0s_unsupported: u8,
+    pub upstream_l1_unsupported: u8,
+    pub upstream_address_valid: u8,
+    pub fhb_revision_id: u8,
+    pub fhb_device_id: u16,
+    pub fhb_vendor_id: u16,
+    pub fhb_subdevice_id: u16,
+    pub fhb_subvendor_id: u16,
+    pub pad2: [u8; 6],
 }
 
 // ---- logging: a static message and up to four values ----
@@ -2435,6 +2445,13 @@ impl Ga10xGsp {
         let bdf = (u64::from(info.domain) << 32)
             | u64::from(info.dev_id & 0xff00)
             | u64::from((info.dev_id >> 3) & 0x1f);
+        let fhb = fw::BusInfo {
+            device_id: info.fhb_device_id,
+            vendor_id: info.fhb_vendor_id,
+            subdevice_id: info.fhb_subdevice_id,
+            subvendor_id: info.fhb_subvendor_id,
+            revision_id: info.fhb_revision_id,
+        };
         let s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
@@ -2453,13 +2470,29 @@ impl Ga10xGsp {
             subsystem_vendor: info.subsystem_vendor,
             subsystem_device: info.subsystem_device,
             revision: info.revision,
+            oor_arch: info.oor_arch,
             behind_bridge: info.behind_bridge != 0,
             flr_supported: info.flr_supported != 0,
             bar0_64b: info.bar0_64b != 0,
+            upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
+            upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
+            upstream_address_valid: info.upstream_address_valid != 0,
+            fhb_bus_info: fhb,
+            chipset_id_info: fw::BusInfo::default(),
+            hypervisor_type: info.hypervisor_type,
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
             host_page_size: info.page_size,
         };
+        note(
+            self.pci,
+            b"sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis)\0",
+            u64::from(info.hypervisor_type),
+            u64::from(info.is_passthru),
+            (u64::from(info.fhb_vendor_id) << 16) | u64::from(info.fhb_device_id),
+            (u64::from(info.upstream_l1_unsupported) << 1)
+                | u64::from(info.upstream_l0s_unsupported),
+        );
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
         // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
